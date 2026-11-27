@@ -1,0 +1,21 @@
+## .NET / Visual Studio build outputs
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## Sensitive OAuth / Admin keys (never commit credentials)
+client_secret*.json
+service_account*.json
+team-config.json
+*.dpapi
+*.bin
+*.pdmtemp
+*.conflict-*
+state.db
+state.db-*

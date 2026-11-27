@@ -1,0 +1,149 @@
+using System;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+using PdmBridge.Agent.Shell;
+using PdmBridge.Core.Vault;
+
+namespace PdmBridge.Agent.UI
+{
+    public sealed class TrayApplicationContext : ApplicationContext
+    {
+        private readonly AgentRuntime _runtime;
+        private readonly NotifyIcon _trayIcon;
+        private readonly SynchronizationContext _uiSyncContext;
+        private VaultExplorerForm? _explorerForm;
+
+        public TrayApplicationContext(ClientSettings settings, bool openExplorerOnStart)
+        {
+            _uiSyncContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            _runtime = new AgentRuntime(settings);
+
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("📂 Kasa Gezgini'ni Aç", null, (_, __) => ShowExplorer());
+            menu.Items.Add("🔄 Şimdi Eşitle (Sync Now)", null, async (_, __) =>
+            {
+                if (_runtime.SyncEngine != null)
+                    await _runtime.SyncEngine.RunFullSyncAsync(CancellationToken.None);
+            });
+            menu.Items.Add("📊 Depolama Paneli (500 GB)", null, (_, __) =>
+            {
+                using var sf = new StorageForm(_runtime);
+                sf.ShowDialog();
+            });
+            menu.Items.Add("⚙️ Ayarlar ve Klasör Yapısı (vault.json)", null, (_, __) =>
+            {
+                using var af = new SetupAndAdminForm(_runtime);
+                af.ShowDialog();
+            });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("❌ Çıkış", null, (_, __) => ExitThread());
+
+            _trayIcon = new NotifyIcon
+            {
+                Icon = SystemIcons.Application,
+                Text = "PDM Drive Bridge — Başlatılıyor...",
+                ContextMenuStrip = menu,
+                Visible = true
+            };
+            _trayIcon.DoubleClick += (_, __) => ShowExplorer();
+
+            _runtime.NotificationRaised += (_, msg) =>
+            {
+                _uiSyncContext.Post(__ =>
+                {
+                    _trayIcon.ShowBalloonTip(3500, "PDM Drive Bridge", msg, ToolTipIcon.Info);
+                }, null);
+            };
+
+            _runtime.SyncCompleted += (_, sum) =>
+            {
+                _uiSyncContext.Post(__ =>
+                {
+                    if (sum.IsOffline)
+                    {
+                        _trayIcon.Icon = SystemIcons.Warning;
+                        _trayIcon.Text = "PDM Drive Bridge — Çevrimdışı";
+                    }
+                    else
+                    {
+                        _trayIcon.Icon = SystemIcons.Shield;
+                        _trayIcon.Text = $"PDM Drive Bridge — Güncel ({_runtime.VaultConfig.SeasonFolder})";
+                    }
+                }, null);
+            };
+
+            _runtime.ShowExplorerRequested += (_, __) =>
+            {
+                _uiSyncContext.Post(___ => ShowExplorer(), null);
+            };
+
+            _runtime.ShowHistoryRequested += (_, relOrFullPath) =>
+            {
+                _uiSyncContext.Post(___ =>
+                {
+                    var rel = _runtime.ToRelativePath(relOrFullPath);
+                    if (string.IsNullOrEmpty(rel)) return;
+                    var vf = _runtime.Db.GetByRelativePath(rel!);
+                    if (vf == null) return;
+                    var hf = new HistoryForm(_runtime, vf);
+                    hf.Show();
+                }, null);
+            };
+
+            if (settings.RegisterExplorerMenu)
+                ContextMenuRegistrar.RegisterExplorerContextMenu(Application.ExecutablePath);
+            ContextMenuRegistrar.SetStartWithWindows(Application.ExecutablePath, settings.StartWithWindows);
+
+            _ = InitializeAsync(openExplorerOnStart);
+        }
+
+        private async System.Threading.Tasks.Task InitializeAsync(bool openExplorerOnStart)
+        {
+            if (!_runtime.ClientSettings.IsConfigured)
+            {
+                using var setup = new SetupAndAdminForm(_runtime);
+                setup.ShowDialog();
+            }
+            else
+            {
+                try
+                {
+                    await _runtime.InitializeAndStartSyncAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _trayIcon.ShowBalloonTip(5000, "PDM Drive Bridge Bağlantı Uyarısı", ex.Message, ToolTipIcon.Warning);
+                }
+            }
+
+            if (openExplorerOnStart)
+                ShowExplorer();
+        }
+
+        public void ShowExplorer()
+        {
+            if (_explorerForm == null || _explorerForm.IsDisposed)
+            {
+                _explorerForm = new VaultExplorerForm(_runtime);
+                _explorerForm.Show();
+            }
+            else
+            {
+                if (_explorerForm.WindowState == FormWindowState.Minimized)
+                    _explorerForm.WindowState = FormWindowState.Normal;
+                _explorerForm.BringToFront();
+                _explorerForm.Activate();
+                _explorerForm.RefreshGrid();
+            }
+        }
+
+        protected override void ExitThreadCore()
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+            _runtime.Dispose();
+            base.ExitThreadCore();
+        }
+    }
+}
