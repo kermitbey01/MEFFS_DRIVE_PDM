@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using PdmBridge.Core.Diagnostics;
 
 namespace PdmBridge.Core.Vault
 {
@@ -25,8 +28,10 @@ namespace PdmBridge.Core.Vault
                 {
                     raw = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
                 }
-                catch
+                catch (Exception ex) when (ex is CryptographicException || ex is PlatformNotSupportedException)
                 {
+                    // Eski sürümlerde DPAPI kullanılamadıysa anahtar düz metin yazılmış olabilir.
+                    PdmLog.Warn("Yönetici imza anahtarı DPAPI ile çözülemedi; düz metin olarak okunuyor.", ex);
                     raw = encrypted;
                 }
 
@@ -46,8 +51,9 @@ namespace PdmBridge.Core.Vault
             {
                 stored = ProtectedData.Protect(rawBytes, null, DataProtectionScope.CurrentUser);
             }
-            catch
+            catch (Exception ex) when (ex is CryptographicException || ex is PlatformNotSupportedException)
             {
+                PdmLog.Warn("DPAPI kullanılamadı; yönetici imza anahtarı ŞİFRESİZ kaydediliyor.", ex);
                 stored = rawBytes;
             }
 
@@ -55,10 +61,22 @@ namespace PdmBridge.Core.Vault
             return (privateXml, publicXml);
         }
 
+        /// <summary>
+        /// 2: tüm ayar alanlarını kapsayan, uzunluk önekli kanonik payload.
+        /// (0/1: eski biçim — IgnorePatterns, NamingRegex, StorageQuotaBytes vb. imzasızdı; artık kabul edilmez.)
+        /// </summary>
+        public const int CurrentSignatureVersion = 2;
+
+        public static bool IsLegacySignature(VaultConfig config) =>
+            config != null &&
+            !string.IsNullOrWhiteSpace(config.AdminSignature) &&
+            config.SignatureVersion < CurrentSignatureVersion;
+
         public static void SignVaultConfig(VaultConfig config)
         {
             var (privateXml, publicXml) = GetOrCreateLocalAdminKeyPair();
             config.AdminPublicKeyXml = publicXml;
+            config.SignatureVersion = CurrentSignatureVersion;
 
             var payloadBytes = Encoding.UTF8.GetBytes(BuildCanonicalPayload(config));
             using var rsa = new RSACryptoServiceProvider(2048);
@@ -77,6 +95,11 @@ namespace PdmBridge.Core.Vault
             if (string.IsNullOrWhiteSpace(pubKey) || string.IsNullOrWhiteSpace(config.AdminSignature))
                 return false;
 
+            // Eski biçim imza kısmi alanları kapsıyordu; imzasız alanlar (IgnorePatterns, NamingRegex,
+            // StorageQuotaBytes...) değiştirilip eski imza korunabileceği için eski biçim reddedilir.
+            if (config.SignatureVersion != CurrentSignatureVersion)
+                return false;
+
             try
             {
                 var payloadBytes = Encoding.UTF8.GetBytes(BuildCanonicalPayload(config));
@@ -86,33 +109,92 @@ namespace PdmBridge.Core.Vault
                 rsa.FromXmlString(pubKey!);
                 return rsa.VerifyData(payloadBytes, CryptoConfig.MapNameToOID("SHA256")!, sigBytes);
             }
-            catch
+            catch (Exception ex) when (ex is FormatException || ex is CryptographicException || ex is System.Xml.XmlException)
             {
+                PdmLog.Warn("vault.json imzası çözümlenemedi (bozuk imza veya anahtar).", ex);
                 return false;
             }
         }
 
-        private static string BuildCanonicalPayload(VaultConfig c)
+        /// <summary>
+        /// İmzalanan kanonik metin. AdminSignature ve AdminPublicKeyXml hariç TÜM alanları kapsar.
+        /// Her değer uzunluk önekiyle yazılır ("5:abcde"): değerler içinde '|' ',' ';' gibi ayırıcılar
+        /// (ör. NamingRegex "^(CH|SU)_") olsa bile alanlar arasında içerik kaydırarak aynı payload'u
+        /// üretmek mümkün değildir.
+        ///
+        /// VaultConfig'e yeni bir alan eklenirse buraya da eklenmeli (ve CurrentSignatureVersion artırılmalı);
+        /// VaultSecurity testi bunu yansıma ile kontrol eder.
+        /// </summary>
+        internal static string BuildCanonicalPayload(VaultConfig c)
         {
             var sb = new StringBuilder();
-            sb.Append(c.SeasonFolder).Append('|');
-            sb.Append(c.SystemFolder).Append('|');
-            sb.Append(c.VersionsFolderName).Append('|');
-            sb.Append(c.VersionPlacement).Append('|');
-            sb.Append(c.RevisionScheme).Append('|');
-            sb.Append(c.InitialRevision).Append('|');
-            sb.Append(c.SelfApprovalAllowed).Append('|');
-            sb.Append(c.AdminSelfApprovalAllowed).Append('|');
-            sb.Append(string.Join(",", c.Admins.OrderBy(a => a, StringComparer.OrdinalIgnoreCase))).Append('|');
+            Field(sb, "sigver", c.SignatureVersion);
+            Field(sb, "name", c.VaultName);
+            Field(sb, "season", c.SeasonFolder);
+            Field(sb, "system", c.SystemFolder);
+            Field(sb, "versions", c.VersionsFolderName);
+            Field(sb, "placement", c.VersionPlacement.ToString());
+            Field(sb, "syncVersions", c.SyncVersionsLocally);
+            Field(sb, "revScheme", c.RevisionScheme);
+            Field(sb, "initialRev", c.InitialRevision);
+            Field(sb, "selfApproval", c.SelfApprovalAllowed);
+            Field(sb, "adminSelfApproval", c.AdminSelfApprovalAllowed);
+            Field(sb, "poll", c.PollSeconds);
+            Field(sb, "settle", c.SettleDelayMs);
+            Field(sb, "parallel", c.MaxParallelDownloads);
+            Field(sb, "quota", c.StorageQuotaBytes);
+            List(sb, "ignore", c.IgnorePatterns);
+            List(sb, "admins", c.Admins);
 
-            foreach (var kv in c.Subteams.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+            var subteams = (c.Subteams ?? new Dictionary<string, SubteamConfig>())
+                .OrderBy(k => k.Key, StringComparer.Ordinal)
+                .ToList();
+            Field(sb, "subteams", subteams.Count);
+            foreach (var kv in subteams)
             {
-                sb.Append(kv.Key).Append(':');
-                sb.Append(string.Join(",", kv.Value.Folders.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))).Append(':');
-                sb.Append(string.Join(",", kv.Value.Reviewers.OrderBy(r => r, StringComparer.OrdinalIgnoreCase))).Append(';');
+                var s = kv.Value ?? new SubteamConfig();
+                Field(sb, "subteam", kv.Key);
+                List(sb, "folders", s.Folders);
+                List(sb, "defaultSubfolders", s.DefaultSubfolders);
+                List(sb, "reviewers", s.Reviewers);
+                Field(sb, "namingRegex", s.NamingRegex);
+                Field(sb, "namingDesc", s.NamingDescription);
             }
 
             return sb.ToString();
+        }
+
+        private static void Field(StringBuilder sb, string key, string? value)
+        {
+            // null ile "" ayrışsın diye null için "-1:" yazılır.
+            sb.Append(key).Append('=');
+            if (value == null)
+            {
+                sb.Append("-1:");
+            }
+            else
+            {
+                sb.Append(value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(value);
+            }
+            sb.Append('\n');
+        }
+
+        private static void Field(StringBuilder sb, string key, long value) =>
+            Field(sb, key, value.ToString(CultureInfo.InvariantCulture));
+
+        private static void Field(StringBuilder sb, string key, bool value) =>
+            Field(sb, key, value ? "true" : "false");
+
+        private static void List(StringBuilder sb, string key, IEnumerable<string>? values)
+        {
+            // Sıra anlamsız (küme) olduğu için sıralanır; Ordinal: kültürden bağımsız ve büyük/küçük harf duyarlı.
+            var sorted = (values ?? Enumerable.Empty<string>())
+                .Select(v => v ?? string.Empty)
+                .OrderBy(v => v, StringComparer.Ordinal)
+                .ToList();
+            Field(sb, key + "#", sorted.Count);
+            foreach (var v in sorted)
+                Field(sb, key, v);
         }
     }
 }

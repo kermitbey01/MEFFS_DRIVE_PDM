@@ -11,6 +11,8 @@ Sistemde hiçbir klasör adı koda sabitlenmemiştir. **Ayarlar & Klasör Yapıs
 
 değiştirebilirsiniz.
 
+> **İmza kapsamı ve sürüm geçişi:** `vault.json`'daki *tüm* ayarlar (yok sayma desenleri, isimlendirme kuralları, depolama kotası, poll/settle süreleri dahil) Yönetici imzası kapsamındadır (`"signatureVersion": 2`). Bu sürüme geçtikten sonra Yönetici, ayarlar ekranından `vault.json`'ı **bir kez yeniden kaydetmelidir**. O yapılana kadar istemciler eski biçimli imzayı reddeder ve "eski imza biçimi" uyarısı gösterir.
+
 ### Örnek `vault.json`:
 ```json
 {
@@ -78,3 +80,10 @@ Bir üye dosyayı check-out edip uzun süre ulaşılamaz duruma gelirse:
 1. **Ayarlar → 3. Aktif Kilitler (Yönetici Force Unlock)** sekmesini açın.
 2. Kilidi seçip **"🔓 Seçili Kilidi Zorla Aç"** düğmesine basın.
 3. İşlem dosya geçmişine (`ForceUnlock`) olarak kaydedilir.
+
+## 4. Hata Düzeltme Modu (🛠)
+Kasa Gezgini'ndeki **🛠 Hata Düzeltme** düğmesi yalnızca Yöneticiler içindir. Açılırken Drive'da `.pdmbridge/debug-yedekleri/` altına kasadaki tüm dosyaların revizyon/sürüm/durum bilgisi ve `vault.json` yedeklenir. Mod açıkken:
+- **Revizyon / sürüm düzeltme:** Rev veya Sürüm hücresine tıklayın (ya da sağ tık → *Revizyon / sürümü düzelt*). Dosya check-out edilmişse reddedilir.
+- **"Güncellenmeli" işaretini kaldırma:** Turuncu (alt dosyası değişmiş) bir montaja sağ tıklayıp *'Güncellenmeli' işaretini kaldır*'ı seçin. Montaj, içindeki dosyaların bugünkü sürümleriyle güncel kabul edilir ve işaret tüm ekipte kalkar; montaj dosyasının kendisi değişmez. Bunu yalnızca alt dosyadaki değişikliğin montajı etkilemediğinden eminseniz yapın (ör. sadece özellik veya renk değişikliği); emin değilseniz montajı SOLIDWORKS'te açıp kaydettirin ve check-in yaptırın. Birden çok turuncu montaj seçilip birlikte kaldırılabilir. Sürüm geçmişinden eski bir montaj dışa aktarılırken o günkü alt sürümler kullanılmaya devam eder.
+
+Her düzeltme, girdiğiniz gerekçeyle birlikte dosyanın geçmişine `ManualFix` olarak yazılır.

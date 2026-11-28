@@ -131,6 +131,11 @@ namespace PdmBridge.Core.Models
         public string NextPageToken { get; set; } = string.Empty;
         public List<RemoteItem> ChangedItems { get; set; } = new List<RemoteItem>();
         public List<string> RemovedFileIds { get; set; } = new List<string>();
+
+        /// <summary>Kilit klasöründe değişiklik olduysa (veya emin olunamıyorsa) true.</summary>
+        public bool LocksChanged { get; set; }
+
+        public bool HasChanges => ChangedItems.Count > 0 || RemovedFileIds.Count > 0;
     }
 
     public sealed class LockRecord
@@ -176,6 +181,8 @@ namespace PdmBridge.Core.Models
             string.Equals(LockOwnerEmail.Trim(), email?.Trim(), StringComparison.OrdinalIgnoreCase);
 
         public string FormattedRevVer => $"Rev {Revision} · v{Version}";
+
+        public VaultFile Clone() => (VaultFile)MemberwiseClone();
     }
 
     public sealed class HistoryEntry
@@ -200,6 +207,11 @@ namespace PdmBridge.Core.Models
         public string RelativePath { get; set; } = string.Empty;
         public int Version { get; set; }
         public string Revision { get; set; } = "00";
+        /// <summary>
+        /// Montajda kaç adet kullanıldığı (tüm seviyeler, bastırılmış bileşenler hariç; alt montaj 3 kez ve içinde
+        /// parça 2 kez varsa 6). 0: bilinmiyor (adet kaydından önceki check-in'ler ya da montaj açık değilken).
+        /// </summary>
+        public int Quantity { get; set; }
     }
 
     public sealed class AssemblyReferenceManifest

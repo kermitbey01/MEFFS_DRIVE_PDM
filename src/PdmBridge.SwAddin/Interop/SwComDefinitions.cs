@@ -1,45 +1,67 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
+using PdmBridge.Core.Diagnostics;
+using SolidWorks.Interop.sldworks;
 
 namespace PdmBridge.SwAddin.Interop
 {
     /// <summary>
-    /// Official SOLIDWORKS ISwAddin COM interface (swpublished.tlb IID: DACFB30A-0B98-11D5-AF25-00C04F6035DF).
-    /// Defining this with ComImport allows building without redistributing proprietary SOLIDWORKS DLLs.
+    /// SOLIDWORKS'ün ISwAddin COM arayüzü; SolidWorks.Interop.swpublished.dll'deki tanımın birebir kopyası
+    /// (IID DA306A0D-EAC5-4406-8610-B1DA805D9270, IUnknown tabanlı, sıra: ConnectToSW, DisconnectFromSW).
+    /// SOLIDWORKS eklentiyi yüklerken bu IID ile QueryInterface yapar; IID yanlışsa eklenti sessizce yüklenmez.
     /// </summary>
     [ComImport]
-    [Guid("DACFB30A-0B98-11D5-AF25-00C04F6035DF")]
-    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    [Guid("DA306A0D-EAC5-4406-8610-B1DA805D9270")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface ISwAddin
     {
-        [DispId(1)]
         bool ConnectToSW([MarshalAs(UnmanagedType.IDispatch)] object ThisSW, int Cookie);
 
-        [DispId(2)]
         bool DisconnectFromSW();
     }
 
+    /// <summary>
+    /// SOLIDWORKS COM çağrıları (resmi interop türleriyle; 'dynamic' SOLIDWORKS nesnelerinde çalışmaz).
+    /// Hepsi SOLIDWORKS ana (STA/UI) thread'inden çağrılmalıdır; thread-pool'dan çağrı tespit edilirse log'a uyarı yazılır.
+    /// </summary>
     public static class SwHostHelper
     {
+        private static int _uiThreadId;
+
+        /// <summary>Eklenti yüklenirken (ConnectToSW, SOLIDWORKS ana thread'i) bir kez çağrılır.</summary>
+        public static void CaptureUiThread() => _uiThreadId = Thread.CurrentThread.ManagedThreadId;
+
+        private static void WarnIfOffUiThread(string operation)
+        {
+            if (_uiThreadId != 0 && Thread.CurrentThread.ManagedThreadId != _uiThreadId)
+            {
+                PdmLog.Warn($"SOLIDWORKS COM çağrısı UI thread dışından yapıldı: {operation} " +
+                            $"(thread {Thread.CurrentThread.ManagedThreadId}, UI {_uiThreadId}).");
+            }
+        }
+
+        private static ISldWorks? App(object? swAppObj) => swAppObj as ISldWorks;
+
+        private static IModelDoc2? ActiveDoc(object? swAppObj) => App(swAppObj)?.ActiveDoc as IModelDoc2;
+
         public static string? GetActiveDocumentPath(object? swAppObj)
         {
             if (swAppObj == null)
                 return null;
 
+            WarnIfOffUiThread(nameof(GetActiveDocumentPath));
             try
             {
-                dynamic swApp = swAppObj;
-                dynamic? activeDoc = swApp.ActiveDoc;
-                if (activeDoc == null)
-                    return null;
-
-                string? path = activeDoc.GetPathName();
+                var path = ActiveDoc(swAppObj)?.GetPathName();
                 return string.IsNullOrWhiteSpace(path) ? null : path;
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn("Aktif SOLIDWORKS belgesinin yolu alınamadı.", ex);
                 return null;
             }
         }
@@ -47,71 +69,324 @@ namespace PdmBridge.SwAddin.Interop
         public static IReadOnlyList<string> GetDocumentDependencies(object? swAppObj, string? docPath)
         {
             var result = new List<string>();
-            if (swAppObj == null || string.IsNullOrWhiteSpace(docPath))
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath))
                 return result;
 
+            WarnIfOffUiThread(nameof(GetDocumentDependencies));
             try
             {
-                dynamic swApp = swAppObj;
-                // GetDocumentDependencies2 returns string array: [name1, path1, name2, path2, ...]
-                object? rawDeps = swApp.GetDocumentDependencies2(docPath, true, true, false);
-                if (rawDeps is string[] arr && arr.Length >= 2)
+                // GetDocumentDependencies2 dizi döner: [ad1, yol1, ad2, yol2, ...]
+                if (swApp.GetDocumentDependencies2(docPath, true, true, false) is Array arr)
                 {
                     var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     for (int i = 1; i < arr.Length; i += 2)
                     {
-                        var depPath = arr[i];
-                        if (!string.IsNullOrWhiteSpace(depPath) && File.Exists(depPath) && seen.Add(depPath))
-                        {
-                            result.Add(depPath);
-                        }
+                        var depPath = arr.GetValue(i)?.ToString();
+                        if (!string.IsNullOrWhiteSpace(depPath) && File.Exists(depPath) && seen.Add(depPath!))
+                            result.Add(depPath!);
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore if document has no dependencies or API call unsupported for doc type
+                // Parça belgelerinde bağımlılık olmaması veya API'nin belge türünü desteklememesi normaldir.
+                PdmLog.Debug($"Belge bağımlılıkları alınamadı ({docPath}): {ex.GetType().Name}: {ex.Message}");
             }
 
             return result;
         }
 
-        public static void SetActiveDocumentReadOnly(object? swAppObj, bool readOnly)
+        /// <summary>
+        /// Bir belgenin doğrudan (bir seviye) referansları. useSearchRules=true: SOLIDWORKS'ün arama kurallarıyla bulunan
+        /// gerçek yerler (sadece var olan dosyalar); false: dosyanın içinde kayıtlı yollar (linkleri doğrulamak için).
+        /// </summary>
+        public static List<string> GetDirectDependencies(object? swAppObj, string docPath, bool useSearchRules)
         {
-            if (swAppObj == null)
-                return;
+            var result = new List<string>();
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath))
+                return result;
 
+            WarnIfOffUiThread(nameof(GetDirectDependencies));
             try
             {
-                dynamic swApp = swAppObj;
-                dynamic? activeDoc = swApp.ActiveDoc;
-                if (activeDoc != null)
+                if (swApp.GetDocumentDependencies2(docPath, false, useSearchRules, false) is Array arr)
                 {
-                    activeDoc.SetReadOnlyState(readOnly);
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 1; i < arr.Length; i += 2)
+                    {
+                        var depPath = arr.GetValue(i)?.ToString();
+                        if (string.IsNullOrWhiteSpace(depPath))
+                            continue;
+                        if (useSearchRules && !File.Exists(depPath))
+                            continue;
+                        if (seen.Add(depPath!))
+                            result.Add(depPath!);
+                    }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Debug($"Doğrudan referanslar alınamadı ({docPath}): {ex.GetType().Name}: {ex.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>Aktif belgede kaydedilmemiş değişiklik var mı?</summary>
+        public static bool IsActiveDocumentDirty(object? swAppObj)
+        {
+            WarnIfOffUiThread(nameof(IsActiveDocumentDirty));
+            try
+            {
+                return ActiveDoc(swAppObj)?.GetSaveFlag() ?? false;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Belgenin kaydedilme durumu okunamadı.", ex);
+                return false;
+            }
+        }
+
+        public static bool IsDocumentOpen(object? swAppObj, string docPath)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath))
+                return false;
+            try
+            {
+                return swApp.GetOpenDocumentByName(docPath) != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public static void CloseDocument(object? swAppObj, string docPath)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath))
+                return;
+
+            WarnIfOffUiThread(nameof(CloseDocument));
+            try
+            {
+                swApp.CloseDoc(docPath);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Belge kapatılamadı: {docPath}", ex);
+            }
+        }
+
+        /// <summary>Belgeyi sessizce açar (swOpenDocOptions_Silent). Başarılıysa true.</summary>
+        public static bool OpenDocument(object? swAppObj, string docPath)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath))
+                return false;
+
+            WarnIfOffUiThread(nameof(OpenDocument));
+            try
+            {
+                // swDocumentTypes_e: Part=1, Assembly=2, Drawing=3
+                int type;
+                switch ((Path.GetExtension(docPath) ?? string.Empty).ToLowerInvariant())
+                {
+                    case ".sldprt": type = 1; break;
+                    case ".sldasm": type = 2; break;
+                    case ".slddrw": type = 3; break;
+                    default: return false;
+                }
+
+                int errors = 0, warnings = 0;
+                var doc = swApp.OpenDoc6(docPath, type, 1, string.Empty, ref errors, ref warnings);
+                if (doc == null || errors != 0)
+                    PdmLog.Warn($"Belge açılırken sorun: {docPath} (errors={errors}, warnings={warnings}).");
+                return doc != null;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Belge açılamadı: {docPath}", ex);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Açık bir belge için SOLIDWORKS Pack and Go çalıştırır: belgenin ve tüm referanslarının kopyasını, her biri için
+        /// <paramref name="mapTarget"/>'in verdiği tam yola kaydeder; kopyalardaki linkler yeni yollara göre güncellenir.
+        /// Pack and Go'nun listelediği belge yolları <paramref name="documentNames"/> ile döner.
+        /// </summary>
+        public static int[] RunPackAndGo(object swAppObj, string docPath, Func<string, string> mapTarget, out List<string> documentNames)
+        {
+            WarnIfOffUiThread(nameof(RunPackAndGo));
+            documentNames = new List<string>();
+
+            var swApp = App(swAppObj) ?? throw new InvalidOperationException("SOLIDWORKS uygulama nesnesi yok.");
+            var doc = swApp.GetOpenDocumentByName(docPath) as IModelDoc2
+                      ?? throw new InvalidOperationException("Belge SOLIDWORKS'te açık değil: " + docPath);
+
+            var ext = doc.Extension;
+            var pg = ext.GetPackAndGo()
+                     ?? throw new InvalidOperationException("Pack and Go başlatılamadı.");
+            pg.IncludeDrawings = false;
+            pg.IncludeSimulationResults = false;
+            pg.IncludeToolboxComponents = true;
+            pg.IncludeSuppressed = true;
+            pg.FlattenToSingleFolder = false;
+
+            pg.GetDocumentNames(out object namesObj);
+            if (namesObj is Array names)
+            {
+                foreach (var n in names)
+                {
+                    var s = n?.ToString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                        documentNames.Add(s!);
+                }
+            }
+            if (documentNames.Count == 0)
+                throw new InvalidOperationException("Pack and Go belge listesi boş geldi.");
+
+            var targets = documentNames.Select(mapTarget).ToArray();
+            for (int i = 0; i < documentNames.Count; i++)
+                PdmLog.Info($"Pack and Go: {documentNames[i]} -> {targets[i]}");
+
+            if (!pg.SetDocumentSaveToNames(targets))
+                throw new InvalidOperationException("Pack and Go hedef yolları kabul edilmedi (SetDocumentSaveToNames).");
+
+            var statuses = new List<int>();
+            if (ext.SavePackAndGo(pg) is Array st)
+            {
+                foreach (var s in st)
+                    statuses.Add(s == null ? -1 : Convert.ToInt32(s));
+            }
+            return statuses.ToArray();
+        }
+
+        /// <summary>
+        /// Kapalı bir belgedeki bir referansı başka bir dosyaya yönlendirir (ISldWorks.ReplaceReferencedDocument).
+        /// Referans veren belge SOLIDWORKS'te açık olmamalıdır.
+        /// </summary>
+        public static bool ReplaceReference(object? swAppObj, string referencingDoc, string oldReference, string newReference)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null)
+                return false;
+
+            WarnIfOffUiThread(nameof(ReplaceReference));
+            try
+            {
+                bool ok = swApp.ReplaceReferencedDocument(referencingDoc, oldReference, newReference);
+                PdmLog.Info($"Referans değiştirildi ({(ok ? "tamam" : "BAŞARISIZ")}): {referencingDoc}: {oldReference} -> {newReference}");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Referans değiştirilemedi: {referencingDoc}: {oldReference} -> {newReference}", ex);
+                return false;
+            }
+        }
+
+        public static void SetActiveDocumentReadOnly(object? swAppObj, bool readOnly)
+        {
+            WarnIfOffUiThread(nameof(SetActiveDocumentReadOnly));
+            try
+            {
+                ActiveDoc(swAppObj)?.SetReadOnlyState(readOnly);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Aktif belge salt-okunur durumu değiştirilemedi (readOnly={readOnly}).", ex);
+            }
+        }
+
+        /// <summary>
+        /// Montajdaki her dosyanın adedi: tüm seviyelerdeki bileşen örnekleri sayılır (alt montaj 3 kez eklenmiş ve içinde
+        /// parça 2 kez varsa parça 6). Bastırılmış (suppressed) bileşenler sayılmaz. Montaj SOLIDWORKS'te açık
+        /// (ya da üst montajla birlikte yüklü) değilse null döner; o durumda adet "bilinmiyor" kaydedilir.
+        /// </summary>
+        public static Dictionary<string, int>? GetComponentQuantities(object? swAppObj, string asmPath)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(asmPath) ||
+                !string.Equals(Path.GetExtension(asmPath), ".sldasm", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            WarnIfOffUiThread(nameof(GetComponentQuantities));
+            try
+            {
+                if (!(swApp.GetOpenDocumentByName(asmPath) is IAssemblyDoc asm))
+                    return null;
+                if (!(asm.GetComponents(false) is Array comps))
+                    return null;
+
+                var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var o in comps)
+                {
+                    if (!(o is Component2 comp))
+                        continue;
+                    try
+                    {
+                        if (comp.IsSuppressed())
+                            continue;
+                        var path = comp.GetPathName();
+                        if (string.IsNullOrWhiteSpace(path))
+                            continue;
+                        counts.TryGetValue(path, out var n);
+                        counts[path] = n + 1;
+                    }
+                    catch (COMException)
+                    {
+                        // Tek bir bozuk bileşen sayımın tamamını düşürmesin.
+                    }
+                }
+                return counts;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Montaj bileşen adetleri okunamadı: {asmPath}", ex);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Açık bir belgenin (montajın içinde yüklü parçalar dahil) bellekteki salt-okunur durumunu değiştirir.
+        /// Belge açık değilse bir şey yapmaz; SOLIDWORKS onu bir dahaki açılışta dosya özniteliğinden okur.
+        /// </summary>
+        public static void SetDocumentReadOnly(object? swAppObj, string docPath, bool readOnly)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath))
+                return;
+
+            WarnIfOffUiThread(nameof(SetDocumentReadOnly));
+            try
+            {
+                if (swApp.GetOpenDocumentByName(docPath) is IModelDoc2 doc)
+                    doc.SetReadOnlyState(readOnly);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Belgenin salt-okunur durumu değiştirilemedi ({docPath}, readOnly={readOnly}).", ex);
             }
         }
 
         public static void ReloadActiveDocument(object? swAppObj, string docPath, bool readOnly)
         {
-            if (swAppObj == null || string.IsNullOrWhiteSpace(docPath))
+            if (string.IsNullOrWhiteSpace(docPath))
                 return;
 
+            WarnIfOffUiThread(nameof(ReloadActiveDocument));
             try
             {
-                dynamic swApp = swAppObj;
-                dynamic? activeDoc = swApp.ActiveDoc;
-                if (activeDoc != null)
-                {
-                    // swReloadOption_e.swReloadOption_DontPrompt = 1
-                    activeDoc.ReloadOrReplace(readOnly, docPath, true);
-                }
+                ActiveDoc(swAppObj)?.ReloadOrReplace(readOnly, docPath, true);
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Error($"Aktif belge yeniden yüklenemedi: {docPath}", ex);
             }
         }
     }

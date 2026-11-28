@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text.Json;
 using PdmBridge.Core.Auth;
+using PdmBridge.Core.Diagnostics;
 
 namespace PdmBridge.Core.Vault
 {
@@ -63,8 +64,9 @@ namespace PdmBridge.Core.Vault
                     var json = File.ReadAllText(path);
                     settings = JsonSerializer.Deserialize<ClientSettings>(json) ?? new ClientSettings();
                 }
-                catch
+                catch (Exception ex)
                 {
+                    PdmLog.Error($"İstemci ayarları okunamadı, varsayılanlar kullanılıyor: {path}", ex);
                     settings = new ClientSettings();
                 }
             }
@@ -112,8 +114,9 @@ namespace PdmBridge.Core.Vault
                     settings.ClientSecretsFilePath = bundledSecretJson;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn("Paketlenmiş team-config.json / client_secret.json uygulanamadı.", ex);
             }
         }
 
@@ -166,9 +169,9 @@ namespace PdmBridge.Core.Vault
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore drive info check errors
+                PdmLog.Debug($"Sürücü bilgisi okunamadı ({localVaultPath}): {ex.Message}");
             }
 
             return null;

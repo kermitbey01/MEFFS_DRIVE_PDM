@@ -1,8 +1,10 @@
 using System;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.SwAddin.Interop;
 using PdmBridge.SwAddin.TaskPane;
+using SolidWorks.Interop.sldworks;
 
 namespace PdmBridge.SwAddin
 {
@@ -17,23 +19,70 @@ namespace PdmBridge.SwAddin
 
         private object? _swApp;
         private int _addinCookie;
-        private object? _taskpaneView;
+        private TaskpaneView? _taskpaneView;
         private VaultTaskPaneControl? _taskPaneControl;
+
+        /// <summary>
+        /// Eklenti SOLIDWORKS sürecinin içinde çalışır; SLDWORKS.exe'nin yapılandırması bizim bağımlılıklarımız için sürüm
+        /// yönlendirmesi (binding redirect) içermez. System.Text.Json gibi kütüphaneler farklı sürüm istediğinde yükleme
+        /// başarısız olmasın diye, bulunamayan derlemeleri eklentinin kendi klasöründen yükle.
+        /// Bu statik kurucu, sınıfın Core türlerine dokunan ilk metodundan önce çalışır; içinde Core türü kullanılmamalı.
+        /// </summary>
+        static SwAddin()
+        {
+            AppDomain.CurrentDomain.AssemblyResolve += ResolveFromAddinFolder;
+        }
+
+        private static System.Reflection.Assembly? ResolveFromAddinFolder(object? sender, ResolveEventArgs args)
+        {
+            try
+            {
+                var simpleName = new System.Reflection.AssemblyName(args.Name).Name;
+                var folder = System.IO.Path.GetDirectoryName(typeof(SwAddin).Assembly.Location);
+                if (string.IsNullOrEmpty(simpleName) || string.IsNullOrEmpty(folder))
+                    return null;
+
+                var candidate = System.IO.Path.Combine(folder, simpleName + ".dll");
+                if (!System.IO.File.Exists(candidate))
+                    return null;
+
+                // Bu klasörden zaten yüklendiyse aynısını ver (iki kopya tür uyuşmazlığı yaratır).
+                foreach (var loaded in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (loaded.IsDynamic)
+                        continue;
+                    string location;
+                    try { location = loaded.Location; } catch { continue; }
+                    if (string.Equals(location, candidate, StringComparison.OrdinalIgnoreCase))
+                        return loaded;
+                }
+
+                return System.Reflection.Assembly.LoadFrom(candidate);
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         public bool ConnectToSW(object ThisSW, int Cookie)
         {
             _swApp = ThisSW;
             _addinCookie = Cookie;
 
+            PdmLog.Initialize("swaddin");
+            SwHostHelper.CaptureUiThread();
+
             try
             {
-                dynamic swApp = ThisSW;
+                var swApp = (ISldWorks)ThisSW;
                 swApp.SetAddinCallbackInfo2(0, this, _addinCookie);
                 CreateTaskPane(swApp);
             }
-            catch
+            catch (Exception ex)
             {
-                // Keep add-in loaded even if taskpane host creation encounters a minor issue
+                // Görev paneli oluşturulamasa da eklenti yüklü kalsın; ama sebebi sahada görülebilsin.
+                PdmLog.Error("SOLIDWORKS görev paneli oluşturulamadı.", ex);
             }
 
             return true;
@@ -49,8 +98,7 @@ namespace PdmBridge.SwAddin
 
                 if (_taskpaneView != null)
                 {
-                    dynamic tp = _taskpaneView;
-                    tp.DeleteView();
+                    _taskpaneView.DeleteView();
                     Marshal.FinalReleaseComObject(_taskpaneView);
                     _taskpaneView = null;
                 }
@@ -61,25 +109,31 @@ namespace PdmBridge.SwAddin
                     _swApp = null;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn("Eklenti SOLIDWORKS'ten ayrılırken hata.", ex);
             }
 
             return true;
         }
 
-        private void CreateTaskPane(dynamic swApp)
+        private void CreateTaskPane(ISldWorks swApp)
         {
             _taskpaneView = swApp.CreateTaskpaneView2(string.Empty, AddinTitle);
             if (_taskpaneView == null)
+            {
+                PdmLog.Warn("CreateTaskpaneView2 null döndü; görev paneli gösterilmeyecek.");
                 return;
+            }
 
             _taskPaneControl = new VaultTaskPaneControl();
             _taskPaneControl.CreateControl();
             _taskPaneControl.AttachToSolidWorks(_swApp!);
 
-            dynamic tp = _taskpaneView;
-            tp.DisplayWindowFromHandlex64(_taskPaneControl.Handle.ToInt64());
+            if (!_taskpaneView.DisplayWindowFromHandlex64(_taskPaneControl.Handle.ToInt64()))
+                PdmLog.Warn("Görev paneli penceresi SOLIDWORKS'e yerleştirilemedi (DisplayWindowFromHandlex64).");
+            else
+                PdmLog.Info("Görev paneli oluşturuldu.");
         }
 
         [ComRegisterFunction]
@@ -108,8 +162,10 @@ namespace PdmBridge.SwAddin
                 Registry.LocalMachine.DeleteSubKeyTree($@"SOFTWARE\SolidWorks\AddIns\{{{AddinGuid}}}", false);
                 Registry.CurrentUser.DeleteSubKeyTree($@"Software\SolidWorks\AddInsStartup\{{{AddinGuid}}}", false);
             }
-            catch
+            catch (Exception ex)
             {
+                // regasm /u sırasında çalışır; hata kayıt kaldırmayı engellememeli.
+                PdmLog.Warn("Eklenti kayıt defteri anahtarları silinemedi.", ex);
             }
         }
     }

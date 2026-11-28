@@ -5,12 +5,14 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using PdmBridge.Core.Diagnostics;
 
 namespace PdmBridge.Ipc
 {
     public sealed class PipeClient
     {
         private readonly string _pipeName;
+        private static DateTime _lastTimeoutLogUtc = DateTime.MinValue;
 
         public PipeClient(string? pipeName = null)
         {
@@ -54,6 +56,13 @@ namespace PdmBridge.Ipc
             }
             catch (TimeoutException)
             {
+                // Agent kapalıyken görev paneli her 4 sn'de bir dener; log'u dakikada bir satırla sınırla.
+                var now = DateTime.UtcNow;
+                if (now - _lastTimeoutLogUtc > TimeSpan.FromMinutes(1))
+                {
+                    _lastTimeoutLogUtc = now;
+                    PdmLog.Warn($"IPC zaman aşımı: Agent'a bağlanılamadı ({request.Command}, {timeoutMs} ms).");
+                }
                 return new IpcResponse
                 {
                     Success = false,
@@ -62,6 +71,7 @@ namespace PdmBridge.Ipc
             }
             catch (Exception ex)
             {
+                PdmLog.Error($"IPC bağlantı hatası ({request.Command}).", ex);
                 return new IpcResponse
                 {
                     Success = false,

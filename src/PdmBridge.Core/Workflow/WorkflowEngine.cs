@@ -90,8 +90,13 @@ namespace PdmBridge.Core.Workflow
                 };
             }
 
+            // Birbirinden bağımsız iki ön sorgu paralel: her Drive isteği ~0,3-0,8 sn sürüyor.
+            var existingLocksTask = _remote.ListLocksAsync(vf.FileId, ct);
+            var remoteItemTask = _remote.GetFileItemAsync(vf.FileId, ct);
+            await Task.WhenAll(existingLocksTask, remoteItemTask).ConfigureAwait(false);
+
             // Acquire short transaction lock using the same 2-step lock mechanism to prevent concurrent transitions
-            var existingLocks = await _remote.ListLocksAsync(vf.FileId, ct).ConfigureAwait(false);
+            var existingLocks = existingLocksTask.Result;
             if (existingLocks.Count > 0)
             {
                 var holder = existingLocks.OrderBy(l => l.CreatedTimeUtc).First();
@@ -102,7 +107,7 @@ namespace PdmBridge.Core.Workflow
                 };
             }
 
-            var remoteItem = await _remote.GetFileItemAsync(vf.FileId, ct).ConfigureAwait(false);
+            var remoteItem = remoteItemTask.Result;
             if (remoteItem == null)
             {
                 return new TransitionResult
@@ -172,6 +177,7 @@ namespace PdmBridge.Core.Workflow
 
             // Acquire transition lock on Drive
             var txLock = await _remote.CreateLockAsync(vf.FileId, norm, _identity, ct).ConfigureAwait(false);
+            bool txLockReleased = false;
             try
             {
                 if (_settleDelay > TimeSpan.Zero)
@@ -197,7 +203,7 @@ namespace PdmBridge.Core.Workflow
                     : remoteItem.Revision;
 
                 string? approvedBy = action == WorkflowAction.Approve ? _identity.Email : remoteItem.ApprovedBy;
-                DateTime? approvedAt = action == WorkflowAction.Approve ? DateTime.UtcNow : remoteItem.ApprovedAtUtc;
+                DateTime? approvedAt = action == WorkflowAction.Approve ? _remote.ServerUtcNow : remoteItem.ApprovedAtUtc;
 
                 var updatedRemote = await _remote.UpdateMetadataAsync(
                     vf.FileId,
@@ -228,9 +234,11 @@ namespace PdmBridge.Core.Workflow
                     archivePath = snap.ArchiveRelativePath;
                 }
 
-                await _remote.AppendHistoryAsync(vf.FileId, new HistoryEntry
+                // Durum Drive'da güncellendi; geçmiş kaydını yazmak ile geçiş kilidini bırakmak birbirinden
+                // bağımsız, paralel yapılır (kullanıcı iki ardışık Drive isteğini beklemesin).
+                var appendHistoryTask = _remote.AppendHistoryAsync(vf.FileId, new HistoryEntry
                 {
-                    TimestampUtc = DateTime.UtcNow,
+                    TimestampUtc = _remote.ServerUtcNow,
                     EventType = "StateTransition",
                     Version = remoteItem.Version,
                     Revision = newRevision,
@@ -244,7 +252,10 @@ namespace PdmBridge.Core.Workflow
                     DriveRevisionId = updatedRemote.HeadRevisionId,
                     VersionArchiveFileId = archiveFileId,
                     VersionArchivePath = archivePath
-                }, ct).ConfigureAwait(false);
+                }, ct);
+                var releaseLockTask = _remote.DeleteLockAsync(txLock.LockId, ct);
+                txLockReleased = true;
+                await Task.WhenAll(appendHistoryTask, releaseLockTask).ConfigureAwait(false);
 
                 if (File.Exists(fullLocalPath))
                     SyncEngine.SetFileReadOnly(fullLocalPath, true);
@@ -269,7 +280,8 @@ namespace PdmBridge.Core.Workflow
             }
             finally
             {
-                await _remote.DeleteLockAsync(txLock.LockId, ct).ConfigureAwait(false);
+                if (!txLockReleased)
+                    await _remote.DeleteLockAsync(txLock.LockId, ct).ConfigureAwait(false);
             }
         }
 

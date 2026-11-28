@@ -32,6 +32,9 @@ namespace PdmBridge.Core.Vault
 
     public sealed class CheckInService
     {
+        /// <summary>Bir montajın referans listesi Drive'a yazıldıktan sonra tetiklenir (yerel referans dizini için).</summary>
+        public event EventHandler<AssemblyReferenceManifest>? ReferenceManifestSaved;
+
         private readonly IRemoteStore _remote;
         private readonly LocalStateDb _db;
         private readonly VersionArchive _versionArchive;
@@ -70,7 +73,8 @@ namespace PdmBridge.Core.Vault
             string relativePath,
             string comment,
             IReadOnlyList<string>? referencedRelativePaths,
-            CancellationToken ct)
+            CancellationToken ct,
+            IReadOnlyDictionary<string, int>? referenceQuantities = null)
         {
             var norm = VaultPathResolver.Normalize(relativePath);
             var fullLocalPath = Path.Combine(_localVaultRoot, norm.Replace('/', Path.DirectorySeparatorChar));
@@ -194,35 +198,53 @@ namespace PdmBridge.Core.Vault
             // Save assembly reference manifest if references were passed
             if (referencedRelativePaths != null && referencedRelativePaths.Count > 0)
             {
+                var qtyByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                if (referenceQuantities != null)
+                {
+                    foreach (var kv in referenceQuantities)
+                        qtyByPath[VaultPathResolver.Normalize(kv.Key)] = kv.Value;
+                }
+
                 var deps = new List<FileReferenceRecord>();
                 foreach (var refPath in referencedRelativePaths)
                 {
                     var refNorm = VaultPathResolver.Normalize(refPath);
+                    // Bir dosya kendine referans veremez; böyle bir satır, başka dosyanın listesinin yanlışlıkla
+                    // gönderildiğini gösterir (çoklu check-in). Kendini listeye yazma.
+                    if (string.Equals(refNorm, norm, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     var refVf = _db.GetByRelativePath(refNorm);
+                    qtyByPath.TryGetValue(refNorm, out var qty);
                     deps.Add(new FileReferenceRecord
                     {
                         FileId = refVf?.FileId ?? string.Empty,
                         RelativePath = refNorm,
                         Version = refVf?.Version ?? 1,
-                        Revision = refVf?.Revision ?? _config.InitialRevision
+                        Revision = refVf?.Revision ?? _config.InitialRevision,
+                        Quantity = qty
                     });
                 }
 
-                await _remote.SaveReferenceManifestAsync(new AssemblyReferenceManifest
+                if (deps.Count > 0)
                 {
-                    ParentFileId = uploadedWorking.FileId,
-                    ParentRelativePath = norm,
-                    ParentVersion = nextVersion,
-                    ParentRevision = currentRevision,
-                    UpdatedUtc = DateTime.UtcNow,
-                    Dependencies = deps
-                }, ct).ConfigureAwait(false);
+                    var manifest = new AssemblyReferenceManifest
+                    {
+                        ParentFileId = uploadedWorking.FileId,
+                        ParentRelativePath = norm,
+                        ParentVersion = nextVersion,
+                        ParentRevision = currentRevision,
+                        UpdatedUtc = _remote.ServerUtcNow,
+                        Dependencies = deps
+                    };
+                    await _remote.SaveReferenceManifestAsync(manifest, ct).ConfigureAwait(false);
+                    ReferenceManifestSaved?.Invoke(this, manifest);
+                }
             }
 
             // Append history entry
             await _remote.AppendHistoryAsync(uploadedWorking.FileId, new HistoryEntry
             {
-                TimestampUtc = DateTime.UtcNow,
+                TimestampUtc = _remote.ServerUtcNow,
                 EventType = "CheckIn",
                 Version = nextVersion,
                 Revision = currentRevision,

@@ -15,4 +15,9 @@
     <ProjectReference Include="..\PdmBridge.Ipc\PdmBridge.Ipc.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Agent ve SOLIDWORKS eklentisinin ortak ipucu sistemi -->
+    <Compile Include="..\Shared\HoverTips.cs" Link="UI\HoverTips.cs" />
+  </ItemGroup>
+
 </Project>

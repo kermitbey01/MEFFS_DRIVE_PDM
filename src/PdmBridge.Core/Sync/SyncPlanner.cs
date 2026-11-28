@@ -9,12 +9,23 @@ namespace PdmBridge.Core.Sync
     public enum SyncActionType
     {
         Download = 0,
+
+        /// <summary>
+        /// Drive'da artık olmayan dosya. Yerel kopya silinmez, .pdmtrash/ klasörüne taşınır.
+        /// Yerelde değişmiş veya kilidi kullanıcıda olan dosyalar için bu aksiyon üretilmez.
+        /// </summary>
         DeleteLocal = 1,
         MarkLocalOnly = 2,
         Conflict = 3,
         SetReadOnly = 4,
         ClearReadOnly = 5,
-        UpdateDbStateOnly = 6
+        UpdateDbStateOnly = 6,
+
+        /// <summary>
+        /// Drive'da bulunamayan ama yerelde değiştirilmiş veya kullanıcıda check-out olan dosya:
+        /// diske hiç dokunulmaz, sadece durum Çakışma olarak işaretlenir.
+        /// </summary>
+        KeepOrphanedLocal = 7
     }
 
     public sealed class LocalDiskFile
@@ -220,24 +231,73 @@ namespace PdmBridge.Core.Sync
                 }
             }
 
-            // 2) Files in DB that no longer exist on remote
+            // 2) Files in DB that no longer appear on remote.
+            //    "Görünmüyor" her zaman "silindi" demek değil (yol çözülemedi, liste eksik geldi vb.),
+            //    bu yüzden asla kalıcı silme yapılmaz:
+            //    - Uzak liste tamamen boşsa (muhtemelen listeleme hatası) hiçbir şeye dokunulmaz.
+            //    - Yerelde değişmiş veya kilidi bende olan dosyaya dokunulmaz (KeepOrphanedLocal).
+            //    - Kalanlar .pdmtrash/ klasörüne taşınır (DeleteLocal).
+            bool remoteListingLooksEmpty = remoteByPath.Count == 0;
+
             foreach (var kv in dbByPath)
             {
                 var relPath = kv.Key;
                 var db = kv.Value;
-                if (remoteByPath.ContainsKey(relPath))
+                if (remoteByPath.ContainsKey(relPath) || string.IsNullOrEmpty(db.FileId))
                     continue;
 
-                if (!string.IsNullOrEmpty(db.FileId))
+                if (remoteListingLooksEmpty)
+                    continue;
+
+                localByPath.TryGetValue(relPath, out var local);
+                if (local == null)
                 {
+                    // Diskte dosya yok: sadece DB kaydı temizlenir.
                     actions.Add(new SyncAction
                     {
                         Type = SyncActionType.DeleteLocal,
                         RelativePath = relPath,
                         UpdatedVaultFile = db,
-                        Reason = "Dosya Drive kasasından silinmiş."
+                        Reason = "Dosya Drive kasasında yok; yerel kayıt temizleniyor."
                     });
+                    continue;
                 }
+
+                bool lockedByMe =
+                    db.IsLockedBy(currentUser.Email) ||
+                    db.Status == LocalSyncStatus.CheckedOutByMe ||
+                    activeLocks.Any(l =>
+                        string.Equals(l.FileId, db.FileId, StringComparison.Ordinal) &&
+                        string.Equals(l.OwnerEmail, currentUser.Email, StringComparison.OrdinalIgnoreCase));
+
+                bool locallyModified =
+                    string.IsNullOrEmpty(db.Md5) ||
+                    string.IsNullOrEmpty(local.Md5) ||
+                    !string.Equals(local.Md5, db.Md5, StringComparison.OrdinalIgnoreCase);
+
+                if (lockedByMe || locallyModified)
+                {
+                    var kept = db.Clone();
+                    kept.Status = LocalSyncStatus.Conflict;
+                    actions.Add(new SyncAction
+                    {
+                        Type = SyncActionType.KeepOrphanedLocal,
+                        RelativePath = relPath,
+                        UpdatedVaultFile = kept,
+                        Reason = lockedByMe
+                            ? "Dosya Drive'da bulunamadı ama check-out sizde; yerel dosyaya dokunulmadı."
+                            : "Dosya Drive'da bulunamadı ama yerelde değiştirilmiş; yerel dosyaya dokunulmadı."
+                    });
+                    continue;
+                }
+
+                actions.Add(new SyncAction
+                {
+                    Type = SyncActionType.DeleteLocal,
+                    RelativePath = relPath,
+                    UpdatedVaultFile = db,
+                    Reason = "Dosya Drive kasasından silinmiş; yerel kopya .pdmtrash/ klasörüne taşınıyor."
+                });
             }
 
             // 3) Local files that are not on remote and were not previously deleted from remote

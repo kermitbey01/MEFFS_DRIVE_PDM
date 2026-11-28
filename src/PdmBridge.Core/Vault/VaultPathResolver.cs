@@ -9,6 +9,9 @@ namespace PdmBridge.Core.Vault
 {
     public sealed class VaultPathResolver
     {
+        /// <summary>Drive'dan silinen dosyaların yerelde taşındığı klasör (kasa köküne göre).</summary>
+        public const string LocalTrashFolderName = ".pdmtrash";
+
         private readonly VaultConfig _config;
 
         public VaultPathResolver(VaultConfig config)
@@ -32,6 +35,13 @@ namespace PdmBridge.Core.Vault
                     norm.StartsWith(sys + "/", StringComparison.OrdinalIgnoreCase));
         }
 
+        public static bool IsLocalTrashPath(string relativePath)
+        {
+            var norm = Normalize(relativePath);
+            return string.Equals(norm, LocalTrashFolderName, StringComparison.OrdinalIgnoreCase) ||
+                   norm.StartsWith(LocalTrashFolderName + "/", StringComparison.OrdinalIgnoreCase);
+        }
+
         public bool IsVersionArchivePath(string relativePath)
         {
             var norm = Normalize(relativePath);
@@ -50,6 +60,9 @@ namespace PdmBridge.Core.Vault
                 return true;
 
             if (IsSystemPath(norm))
+                return true;
+
+            if (IsLocalTrashPath(norm))
                 return true;
 
             if (!_config.SyncVersionsLocally && IsVersionArchivePath(norm))

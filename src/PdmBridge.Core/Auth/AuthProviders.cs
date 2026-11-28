@@ -9,6 +9,7 @@ using Google.Apis.Auth.OAuth2;
 using Google.Apis.Drive.v3;
 using Google.Apis.Services;
 using Google.Apis.Util.Store;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 
 namespace PdmBridge.Core.Auth
@@ -52,8 +53,9 @@ namespace PdmBridge.Core.Auth
             {
                 stored = ProtectedData.Protect(raw, null, DataProtectionScope.CurrentUser);
             }
-            catch
+            catch (Exception ex) when (ex is CryptographicException || ex is PlatformNotSupportedException)
             {
+                PdmLog.Warn("DPAPI kullanılamadı; OAuth token ŞİFRESİZ saklanıyor.", ex);
                 stored = raw;
             }
             File.WriteAllBytes(GetFilePath(key), stored);
@@ -80,8 +82,10 @@ namespace PdmBridge.Core.Auth
             {
                 raw = ProtectedData.Unprotect(stored, null, DataProtectionScope.CurrentUser);
             }
-            catch
+            catch (Exception ex) when (ex is CryptographicException || ex is PlatformNotSupportedException)
             {
+                // Eski/şifresiz kaydedilmiş token olabilir; düz metin olarak denenir.
+                PdmLog.Warn($"OAuth token DPAPI ile çözülemedi ({Path.GetFileName(path)}); düz metin olarak okunuyor.", ex);
                 raw = stored;
             }
 

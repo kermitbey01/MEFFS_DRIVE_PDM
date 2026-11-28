@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Remote;
 
@@ -275,8 +276,9 @@ namespace PdmBridge.Core.Vault
                     {
                         Directory.Delete(dir, recursive: false);
                     }
-                    catch
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                     {
+                        PdmLog.Debug($"Boş yerel klasör silinemedi ({dir}): {ex.Message}");
                     }
                 }
             }

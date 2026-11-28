@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Remote;
 
 namespace PdmBridge.Core.Vault
@@ -167,8 +168,9 @@ namespace PdmBridge.Core.Vault
                     old.Delete();
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn($"Eski yedekler temizlenemedi: {folder}", ex);
             }
         }
     }

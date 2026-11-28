@@ -10,12 +10,27 @@ namespace PdmBridge.Core.Remote
 {
     public interface IRemoteStore
     {
+        /// <summary>
+        /// Sunucu (Google Drive) saatine göre şimdiki zaman. Drive'a yazılan her zaman damgası (geçmiş,
+        /// onay tarihi, kilit) bununla alınır; böylece saati yanlış olan bir bilgisayar sırayı/kayıtları bozamaz.
+        /// </summary>
+        DateTime ServerUtcNow { get; }
+
         Task<VaultConfig?> TryLoadVaultConfigAsync(CancellationToken ct);
         Task SaveVaultConfigAsync(VaultConfig config, CancellationToken ct);
         Task<string> EnsureFolderByPathAsync(string relativeFolderPath, CancellationToken ct);
 
         Task<string> GetStartPageTokenAsync(CancellationToken ct);
+        /// <summary>Drive'daki ağacı baştan listeler (pahalı) ve bellek içi ağaç önbelleğini yeniler.</summary>
         Task<IReadOnlyList<RemoteItem>> ListTreeAsync(CancellationToken ct);
+
+        /// <summary>
+        /// Önbellekteki ağacı döndürür; önbellek boşsa bir kez <see cref="ListTreeAsync"/> çağırır.
+        /// Önbellek <see cref="GetChangesAsync"/> ile artımlı güncellenir.
+        /// </summary>
+        Task<IReadOnlyList<RemoteItem>> GetCachedTreeAsync(CancellationToken ct);
+
+        /// <summary>Changes feed'ini okur ve ağaç önbelleğine uygular. Tüm ağacı listelemez.</summary>
         Task<ChangeBatch> GetChangesAsync(string pageToken, CancellationToken ct);
 
         Task<RemoteItem?> GetFileItemAsync(string fileId, CancellationToken ct);

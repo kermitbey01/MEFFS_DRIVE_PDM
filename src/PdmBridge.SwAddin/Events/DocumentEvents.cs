@@ -10,6 +10,13 @@ using PdmBridge.SwAddin.Properties;
 
 namespace PdmBridge.SwAddin.Events
 {
+    /// <summary>
+    /// ÖNEMLİ: Bu sınıftaki await'lerde ConfigureAwait(false) KULLANILMAZ.
+    /// Devam kodu SOLIDWORKS COM nesnelerine (SetActiveDocumentReadOnly, ReloadActiveDocument,
+    /// CustomPropertySync) ve MessageBox'a dokunuyor; bunlar SOLIDWORKS'ün ana STA (UI) thread'inde
+    /// çalışmak zorunda. Görev paneli WinForms SynchronizationContext'i yakaladığı için düz await
+    /// devamı UI thread'ine geri getirir. Metotlar UI thread'inden çağrılmalıdır.
+    /// </summary>
     public sealed class DocumentEvents
     {
         private readonly object _swAppObj;
@@ -31,7 +38,7 @@ namespace PdmBridge.SwAddin.Events
             {
                 Command = IpcCommandType.GetStatus,
                 FilePaths = new List<string> { docPath }
-            }).ConfigureAwait(false);
+            });
 
             var status = resp.FileStatuses.FirstOrDefault();
             if (status == null)
@@ -82,7 +89,7 @@ namespace PdmBridge.SwAddin.Events
                     {
                         Command = IpcCommandType.GetLatest,
                         FilePaths = new List<string> { docPath }
-                    }).ConfigureAwait(false);
+                    });
 
                     if (latestResp.Success)
                     {
@@ -108,7 +115,7 @@ namespace PdmBridge.SwAddin.Events
             {
                 Command = IpcCommandType.GetStatus,
                 FilePaths = new List<string> { docPath }
-            }).ConfigureAwait(false);
+            });
 
             var status = resp.FileStatuses.FirstOrDefault();
             if (status == null || status.SyncStatus == LocalSyncStatus.LocalOnly)
@@ -153,7 +160,7 @@ namespace PdmBridge.SwAddin.Events
             {
                 Command = IpcCommandType.CheckOut,
                 FilePaths = new List<string> { docPath }
-            }).ConfigureAwait(false);
+            });
 
             if (!lockResp.Success)
             {

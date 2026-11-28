@@ -25,6 +25,8 @@ namespace PdmBridge.Core.Tests
         private VaultConfig? _vaultConfig;
         private int _revCounter = 100;
 
+        public DateTime ServerUtcNow => DateTime.UtcNow;
+
         public IReadOnlyCollection<string> CreatedFolders
         {
             get { lock (_gate) return _folders.ToList(); }
@@ -59,6 +61,21 @@ namespace PdmBridge.Core.Tests
         {
             lock (_gate)
             {
+                ListTreeCallCount++;
+                var list = _itemsById.Values
+                    .Where(x => !x.IsTrashed)
+                    .Select(CloneItem)
+                    .ToList();
+                return Task.FromResult<IReadOnlyList<RemoteItem>>(list);
+            }
+        }
+
+        public int ListTreeCallCount { get; private set; }
+
+        public Task<IReadOnlyList<RemoteItem>> GetCachedTreeAsync(CancellationToken ct)
+        {
+            lock (_gate)
+            {
                 var list = _itemsById.Values
                     .Where(x => !x.IsTrashed)
                     .Select(CloneItem)
@@ -74,8 +91,19 @@ namespace PdmBridge.Core.Tests
                 return Task.FromResult(new ChangeBatch
                 {
                     NextPageToken = "token-next",
-                    ChangedItems = _itemsById.Values.Select(CloneItem).ToList()
+                    ChangedItems = _itemsById.Values.Select(CloneItem).ToList(),
+                    LocksChanged = true
                 });
+            }
+        }
+
+        /// <summary>Test: Drive'dan dosya silinmesini taklit eder.</summary>
+        public void RemoveItem(string fileId)
+        {
+            lock (_gate)
+            {
+                _itemsById.Remove(fileId);
+                _contentById.Remove(fileId);
             }
         }
 

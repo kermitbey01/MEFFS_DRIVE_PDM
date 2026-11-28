@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Remote;
 using PdmBridge.Core.State;
@@ -34,6 +36,17 @@ namespace PdmBridge.Core.Sync
         private readonly SemaphoreSlim _syncMutex = new SemaphoreSlim(1, 1);
         private CancellationTokenSource? _loopCts;
         private FileSystemWatcher? _watcher;
+
+        // Poll maliyeti: ağaç GoogleDriveStore içinde önbellekte tutulur ve changes feed ile güncellenir.
+        // Tam listeleme sadece başlangıçta ve emniyet için belirli aralıklarla yapılır.
+        // Kilit listesi de sadece locks/ klasöründe değişiklik olduğunda (veya emniyet aralığında) yenilenir.
+        public static readonly TimeSpan FullResyncInterval = TimeSpan.FromMinutes(30);
+        public static readonly TimeSpan LockRefreshInterval = TimeSpan.FromSeconds(60);
+
+        private IReadOnlyList<LockRecord>? _cachedLocks;
+        private DateTime _lastFullSyncUtc = DateTime.MinValue;
+        private DateTime _lastLockRefreshUtc = DateTime.MinValue;
+        private volatile bool _locksDirty = true;
 
         public event EventHandler<SyncSummary>? SyncCompleted;
         public event EventHandler<string>? NotificationRaised;
@@ -71,12 +84,29 @@ namespace PdmBridge.Core.Sync
                 _currentUser = newUser;
         }
 
+        /// <summary>
+        /// Bu istemci kilit aldı/bıraktıysa çağrılır; bir sonraki poll'da kilit listesi
+        /// changes feed'i beklemeden yeniden okunur.
+        /// </summary>
+        public void MarkLocksDirty() => _locksDirty = true;
+
         public async Task<SyncSummary> RunFullSyncAsync(CancellationToken ct)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             await _syncMutex.WaitAsync(ct).ConfigureAwait(false);
+            var waitedForMutexMs = sw.ElapsedMilliseconds;
             try
             {
-                var remoteCfg = await _remote.TryLoadVaultConfigAsync(ct).ConfigureAwait(false);
+                // Bağımsız iki istek paralel: vault.json ve değişiklik token'ı.
+                // Token listelemeden ÖNCE alınmalı: listeleme sırasında olan değişiklikler bir sonraki
+                // poll'da tekrar uygulanır (uygulama idempotent).
+                var remoteCfgTask = _remote.TryLoadVaultConfigAsync(ct);
+                var startTokenTask = _remote.GetStartPageTokenAsync(ct);
+                await Task.WhenAll(remoteCfgTask, startTokenTask).ConfigureAwait(false);
+                var remoteCfg = remoteCfgTask.Result;
+                var startToken = startTokenTask.Result;
+                var configAndTokenMs = sw.ElapsedMilliseconds;
+
                 if (remoteCfg != null)
                 {
                     bool requireSignature = !string.IsNullOrWhiteSpace(_trustedAdminPublicKeyXml) ||
@@ -84,9 +114,11 @@ namespace PdmBridge.Core.Sync
 
                     if (requireSignature && !VaultSecurity.VerifyVaultConfigSignature(remoteCfg, _trustedAdminPublicKeyXml))
                     {
-                        NotificationRaised?.Invoke(
-                            this,
-                            "🚨 GÜVENLİK UYARISI: Drive'daki vault.json (rol ve klasör ayarları) Yönetici imzası olmadan değiştirilmiş! Yetkisiz değişiklik reddedildi.");
+                        var msg = VaultSecurity.IsLegacySignature(remoteCfg)
+                            ? "⚠️ Drive'daki vault.json eski imza biçiminde (tüm ayarları kapsamıyor) ve reddedildi. Yöneticinin ayarları bir kez yeniden kaydetmesi gerekiyor."
+                            : "🚨 GÜVENLİK UYARISI: Drive'daki vault.json (rol ve klasör ayarları) Yönetici imzası olmadan değiştirilmiş! Yetkisiz değişiklik reddedildi.";
+                        PdmLog.Warn($"vault.json imza doğrulaması başarısız (imza sürümü {remoteCfg.SignatureVersion}).");
+                        NotificationRaised?.Invoke(this, msg);
                     }
                     else
                     {
@@ -97,9 +129,14 @@ namespace PdmBridge.Core.Sync
                     }
                 }
 
-                var startToken = await _remote.GetStartPageTokenAsync(ct).ConfigureAwait(false);
-                var remoteTree = await _remote.ListTreeAsync(ct).ConfigureAwait(false);
-                var activeLocks = await _remote.ListAllLocksAsync(ct).ConfigureAwait(false);
+                // Ağaç ve kilit listesi de birbirinden bağımsız: paralel.
+                var remoteTreeTask = _remote.ListTreeAsync(ct);
+                var activeLocksTask = RefreshLocksAsync(ct);
+                await Task.WhenAll(remoteTreeTask, activeLocksTask).ConfigureAwait(false);
+                var remoteTree = remoteTreeTask.Result;
+                var activeLocks = activeLocksTask.Result;
+                var treeAndLocksMs = sw.ElapsedMilliseconds;
+
                 var dbFiles = _db.GetAllFiles();
                 var localFiles = ScanLocalFiles(dbFiles);
 
@@ -114,6 +151,12 @@ namespace PdmBridge.Core.Sync
                 var summary = await ApplyActionsAsync(actions, ct).ConfigureAwait(false);
                 _db.SetMeta("changesPageToken", startToken);
                 _db.SetMeta("lastSyncUtc", DateTime.UtcNow.ToString("O"));
+                _lastFullSyncUtc = DateTime.UtcNow;
+
+                PdmLog.Info($"Tam senkron: {remoteTree.Count} uzak öğe, {activeLocks.Count} aktif kilit, " +
+                            $"{summary.DownloadedCount} indirildi, {summary.ConflictCount} çakışma, {summary.DeletedCount} .pdmtrash. " +
+                            $"Süre {sw.ElapsedMilliseconds} ms (sıra bekleme {waitedForMutexMs}, vault.json+token {configAndTokenMs - waitedForMutexMs}, " +
+                            $"ağaç+kilitler {treeAndLocksMs - configAndTokenMs}, yerel+uygulama {sw.ElapsedMilliseconds - treeAndLocksMs}).");
 
                 SetOfflineState(false);
                 SyncCompleted?.Invoke(this, summary);
@@ -121,6 +164,7 @@ namespace PdmBridge.Core.Sync
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
+                PdmLog.Error("Tam senkron başarısız.", ex);
                 SetOfflineState(true);
                 var errSummary = new SyncSummary
                 {
@@ -139,16 +183,27 @@ namespace PdmBridge.Core.Sync
         public async Task<SyncSummary> PollChangesAsync(CancellationToken ct)
         {
             var token = _db.GetMeta("changesPageToken");
-            if (string.IsNullOrEmpty(token))
+            bool fullResyncDue = DateTime.UtcNow - _lastFullSyncUtc >= FullResyncInterval;
+            if (string.IsNullOrEmpty(token) || fullResyncDue || _cachedLocks == null)
                 return await RunFullSyncAsync(ct).ConfigureAwait(false);
 
             await _syncMutex.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                // 1 API çağrısı (değişiklik yoksa): changes feed. Ağaç önbellekten gelir.
                 var batch = await _remote.GetChangesAsync(token!, ct).ConfigureAwait(false);
-                // Perform full tree reconciliation whenever changes arrive or locks change
-                var remoteTree = await _remote.ListTreeAsync(ct).ConfigureAwait(false);
-                var activeLocks = await _remote.ListAllLocksAsync(ct).ConfigureAwait(false);
+                var remoteTree = await _remote.GetCachedTreeAsync(ct).ConfigureAwait(false);
+
+                bool lockRefreshDue = _locksDirty ||
+                                      batch.LocksChanged ||
+                                      DateTime.UtcNow - _lastLockRefreshUtc >= LockRefreshInterval;
+                var activeLocks = lockRefreshDue
+                    ? await RefreshLocksAsync(ct).ConfigureAwait(false)
+                    : _cachedLocks!;
+
+                if (batch.HasChanges)
+                    PdmLog.Debug($"Poll: {batch.ChangedItems.Count} değişen, {batch.RemovedFileIds.Count} silinen, kilitDeğişti={batch.LocksChanged}.");
+
                 var dbFiles = _db.GetAllFiles();
                 var localFiles = ScanLocalFiles(dbFiles);
 
@@ -171,6 +226,7 @@ namespace PdmBridge.Core.Sync
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
+                PdmLog.Error("Değişiklik sorgusu (poll) başarısız.", ex);
                 SetOfflineState(true);
                 var errSummary = new SyncSummary
                 {
@@ -183,6 +239,23 @@ namespace PdmBridge.Core.Sync
             finally
             {
                 _syncMutex.Release();
+            }
+        }
+
+        private async Task<IReadOnlyList<LockRecord>> RefreshLocksAsync(CancellationToken ct)
+        {
+            _locksDirty = false; // Okumadan önce temizle: okuma sırasında gelen MarkLocksDirty kaybolmasın
+            try
+            {
+                var locks = await _remote.ListAllLocksAsync(ct).ConfigureAwait(false);
+                _cachedLocks = locks;
+                _lastLockRefreshUtc = DateTime.UtcNow;
+                return locks;
+            }
+            catch
+            {
+                _locksDirty = true;
+                throw;
             }
         }
 
@@ -246,12 +319,24 @@ namespace PdmBridge.Core.Sync
 
             _ = Task.Run(async () =>
             {
-                await RunFullSyncAsync(ct).ConfigureAwait(false);
-                while (!ct.IsCancellationRequested)
+                try
                 {
-                    var delaySec = Math.Max(5, _config.PollSeconds);
-                    await Task.Delay(TimeSpan.FromSeconds(delaySec), ct).ConfigureAwait(false);
-                    await PollChangesAsync(ct).ConfigureAwait(false);
+                    await RunFullSyncAsync(ct).ConfigureAwait(false);
+                    while (!ct.IsCancellationRequested)
+                    {
+                        var delaySec = Math.Max(5, _config.PollSeconds);
+                        await Task.Delay(TimeSpan.FromSeconds(delaySec), ct).ConfigureAwait(false);
+                        await PollChangesAsync(ct).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // Normal kapanış
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Error("Arka plan senkron döngüsü beklenmedik şekilde durdu.", ex);
+                    NotificationRaised?.Invoke(this, $"Arka plan senkronu durdu: {ex.Message}");
                 }
             }, ct);
         }
@@ -266,9 +351,9 @@ namespace PdmBridge.Core.Sync
                 _loopCts?.Dispose();
                 _loopCts = null;
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore cleanup exceptions
+                PdmLog.Warn("Arka plan döngüsü durdurulurken hata.", ex);
             }
         }
 
@@ -333,6 +418,7 @@ namespace PdmBridge.Core.Sync
             await Task.WhenAll(downloadTasks).ConfigureAwait(false);
             summary.DownloadedCount = downloadActions.Count;
 
+            string? trashBatchFolder = null;
             foreach (var action in actions.Where(a => a.Type != SyncActionType.Download))
             {
                 var fullPath = GetFullLocalPath(action.RelativePath);
@@ -365,13 +451,34 @@ namespace PdmBridge.Core.Sync
 
                     case SyncActionType.DeleteLocal:
                     {
-                        summary.DeletedCount++;
                         if (File.Exists(fullPath))
                         {
-                            SetFileReadOnly(fullPath, false);
-                            File.Delete(fullPath);
+                            summary.DeletedCount++;
+                            trashBatchFolder ??= Path.Combine(
+                                _localVaultRoot,
+                                VaultPathResolver.LocalTrashFolderName,
+                                DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
+
+                            var trashedPath = MoveToLocalTrash(fullPath, action.RelativePath, trashBatchFolder);
+                            PdmLog.Info($"Drive'da bulunamayan dosya .pdmtrash'e taşındı: {action.RelativePath} -> {trashedPath}");
+                            NotificationRaised?.Invoke(this,
+                                $"Drive'dan silinmiş: {Path.GetFileName(action.RelativePath)} → {VaultPathResolver.LocalTrashFolderName} klasörüne taşındı.");
                         }
                         _db.DeleteByRelativePath(action.RelativePath);
+                        break;
+                    }
+
+                    case SyncActionType.KeepOrphanedLocal:
+                    {
+                        // Diske dokunma. Sadece ilk tespitte bildir (her poll'da tekrar uyarı vermesin).
+                        var previous = _db.GetByRelativePath(action.RelativePath);
+                        if (previous == null || previous.Status != LocalSyncStatus.Conflict)
+                        {
+                            summary.ConflictCount++;
+                            PdmLog.Warn($"Drive'da bulunamayan dosya korunuyor: {action.RelativePath} — {action.Reason}");
+                            NotificationRaised?.Invoke(this, $"⚠️ {Path.GetFileName(action.RelativePath)}: {action.Reason}");
+                        }
+                        _db.UpsertFile(action.UpdatedVaultFile);
                         break;
                     }
 
@@ -405,6 +512,47 @@ namespace PdmBridge.Core.Sync
             }
 
             return summary;
+        }
+
+        /// <summary>
+        /// Dosyayı kalıcı silmek yerine &lt;kasa&gt;/.pdmtrash/&lt;zaman&gt;/&lt;göreli yol&gt; altına taşır.
+        /// </summary>
+        private static string MoveToLocalTrash(string fullPath, string relativePath, string trashBatchFolder)
+        {
+            var target = Path.Combine(
+                trashBatchFolder,
+                VaultPathResolver.Normalize(relativePath).Replace('/', Path.DirectorySeparatorChar));
+
+            var targetDir = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(targetDir))
+                Directory.CreateDirectory(targetDir);
+
+            var trashRoot = Path.GetDirectoryName(trashBatchFolder);
+            if (!string.IsNullOrEmpty(trashRoot))
+            {
+                try
+                {
+                    var di = new DirectoryInfo(trashRoot);
+                    if ((di.Attributes & FileAttributes.Hidden) == 0)
+                        di.Attributes |= FileAttributes.Hidden;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    PdmLog.Warn($".pdmtrash gizli yapılamadı: {trashRoot}", ex);
+                }
+            }
+
+            if (File.Exists(target))
+            {
+                var dir = Path.GetDirectoryName(target) ?? string.Empty;
+                var name = Path.GetFileNameWithoutExtension(target);
+                var ext = Path.GetExtension(target);
+                target = Path.Combine(dir, $"{name}.{Guid.NewGuid():N}{ext}");
+            }
+
+            SetFileReadOnly(fullPath, false);
+            File.Move(fullPath, target);
+            return target;
         }
 
         private async Task DownloadFileToDiskAsync(string fileId, string fullPath, bool editable, CancellationToken ct)
@@ -515,9 +663,10 @@ namespace PdmBridge.Core.Sync
                     LastUpdatedUtc = DateTime.UtcNow
                 });
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore transient file creation races
+                // Dosya oluşturulurken kilitli olabilir (SOLIDWORKS hâlâ yazıyor); bir sonraki taramada yakalanır.
+                PdmLog.Debug($"Yeni yerel dosya işlenemedi ({fullPath}): {ex.GetType().Name}: {ex.Message}");
             }
         }
 

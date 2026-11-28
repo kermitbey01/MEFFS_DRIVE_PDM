@@ -1,6 +1,8 @@
 using System;
 using System.Globalization;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Ipc;
+using SolidWorks.Interop.sldworks;
 
 namespace PdmBridge.SwAddin.Properties
 {
@@ -16,9 +18,7 @@ namespace PdmBridge.SwAddin.Properties
 
             try
             {
-                dynamic swApp = swAppObj;
-                dynamic? doc = swApp.ActiveDoc;
-                if (doc == null)
+                if (!(swAppObj is ISldWorks swApp) || !(swApp.ActiveDoc is IModelDoc2 doc))
                     return;
 
                 string? activePath = doc.GetPathName();
@@ -28,11 +28,7 @@ namespace PdmBridge.SwAddin.Properties
                     return;
                 }
 
-                dynamic? ext = doc.Extension;
-                if (ext == null)
-                    return;
-
-                dynamic? propMgr = ext.CustomPropertyManager[""];
+                var propMgr = doc.Extension?.get_CustomPropertyManager("");
                 if (propMgr == null)
                     return;
 
@@ -47,20 +43,22 @@ namespace PdmBridge.SwAddin.Properties
                         ? status.ApprovedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                         : string.Empty);
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore if document is strictly read-only or property manager unavailable
+                // Belge salt-okunur veya özellik yöneticisi kullanılamıyor olabilir.
+                PdmLog.Warn($"Özel özellikler senkronlanamadı: {status.RelativePath}", ex);
             }
         }
 
-        private static void SetTextProperty(dynamic propMgr, string name, string value)
+        private static void SetTextProperty(CustomPropertyManager propMgr, string name, string value)
         {
             try
             {
                 propMgr.Add3(name, SwCustomInfoText, value ?? string.Empty, SwCustomPropertyReplace);
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn($"Özel özellik yazılamadı: {name}", ex);
             }
         }
     }

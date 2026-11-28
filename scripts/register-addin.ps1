@@ -19,12 +19,17 @@ if (-not (Test-Path $RegAsm64)) {
     throw "64-bit RegAsm.exe bulunamadi: $RegAsm64"
 }
 
+# RegAsm, imzasiz derleme icin stderr'e uyari (RA0000) yazar. Windows PowerShell 5.1'de "Stop" modunda stderr'e
+# yazilan her satir hata sayilip betigi durdurdugu icin RegAsm cmd uzerinden calistirilir ve cikis koduna bakilir.
+$ErrorActionPreference = "Continue"
 if ($Unregister) {
     Write-Host "SOLIDWORKS eklenti kaydi kaldiriliyor..." -ForegroundColor Yellow
-    & $RegAsm64 /unregister "$AddinDllPath"
+    cmd /c "`"$RegAsm64`" /nologo /unregister `"$AddinDllPath`" 2>&1"
+    if ($LASTEXITCODE -ne 0) { throw "RegAsm /unregister basarisiz (cikis kodu $LASTEXITCODE)." }
     Write-Host "Kayit kaldirildi." -ForegroundColor Green
 } else {
     Write-Host "SOLIDWORKS 2025 eklentisi COM kaydi yapiliyor (Yonetici yetkisi gerekir)..." -ForegroundColor Cyan
-    & $RegAsm64 /codebase "$AddinDllPath"
+    cmd /c "`"$RegAsm64`" /nologo /codebase `"$AddinDllPath`" 2>&1"
+    if ($LASTEXITCODE -ne 0) { throw "RegAsm basarisiz (cikis kodu $LASTEXITCODE). Yonetici olarak calistirdiginizdan emin olun." }
     Write-Host "SOLIDWORKS eklentisi basariyla kaydedildi!" -ForegroundColor Green
 }

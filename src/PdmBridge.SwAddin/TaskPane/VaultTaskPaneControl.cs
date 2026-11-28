@@ -6,11 +6,14 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
+using PdmBridge.Core.Vault;
 using PdmBridge.Ipc;
 using PdmBridge.SwAddin.Events;
 using PdmBridge.SwAddin.Interop;
 using PdmBridge.SwAddin.Properties;
+using PdmBridge.Shared.UI;
 
 namespace PdmBridge.SwAddin.TaskPane
 {
@@ -31,6 +34,8 @@ namespace PdmBridge.SwAddin.TaskPane
 
         public VaultTaskPaneControl()
         {
+            // Tablo hücresi ipuçları SOLIDWORKS penceresinin üstünde asılı kalmasın.
+            HoverTips.Install(this);
             Size = new Size(340, 620);
             BackColor = Color.FromArgb(247, 249, 252);
 
@@ -63,7 +68,7 @@ namespace PdmBridge.SwAddin.TaskPane
             var buttonPanel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 112,
+                Height = 150,
                 Padding = new Padding(6, 4, 6, 4)
             };
 
@@ -80,12 +85,13 @@ namespace PdmBridge.SwAddin.TaskPane
                 buttonPanel.Controls.Add(btn);
             }
 
-            AddButton("🔒 Check-out", async (_, __) => await RunCheckOutAsync());
-            AddButton("📤 Check-in...", async (_, __) => await RunCheckInAsync());
-            AddButton("↩️ Undo Check-out", async (_, __) => await RunSimpleCommandAsync(IpcCommandType.UndoCheckOut));
-            AddButton("⬇️ Son Sürümü Al", async (_, __) => await RunGetLatestAsync());
-            AddButton("🚦 Kontrole / Onayla", async (_, __) => await RunTransitionAsync());
-            AddButton("📜 Geçmiş / Kasa", async (_, __) => await OpenHistoryOrExplorerAsync());
+            AddButton("🔒 Check-out", (_, __) => RunSafe("Check-out", RunCheckOutAsync));
+            AddButton("📤 Check-in...", (_, __) => RunSafe("Check-in", RunCheckInAsync));
+            AddButton("↩️ Undo Check-out", (_, __) => RunSafe("Undo Check-out", RunUndoCheckOutAsync));
+            AddButton("⬇️ Son Sürümü Al", (_, __) => RunSafe("Son Sürümü Al", RunGetLatestAsync));
+            AddButton("🚦 Kontrole / Onayla", (_, __) => RunSafe("Durum Geçişi", RunTransitionAsync));
+            AddButton("📜 Geçmiş / Kasa", (_, __) => RunSafe("Geçmiş / Kasa", OpenHistoryOrExplorerAsync));
+            AddButton("📥 Kasaya Al", (_, __) => RunSafe("Kasaya Al", RunImportToVaultAsync));
 
             _depsGrid = new DataGridView
             {
@@ -109,7 +115,58 @@ namespace PdmBridge.SwAddin.TaskPane
             Controls.Add(headerPanel);
 
             _pollTimer = new Timer { Interval = 4000 };
-            _pollTimer.Tick += async (_, __) => await RefreshActiveDocumentStatusAsync(isPeriodicPoll: true);
+            _pollTimer.Tick += async (_, __) =>
+            {
+                // WinForms Timer, MessageBox'ın modal döngüsünde de tetiklenir; yeniden girişi engelle.
+                if (_refreshInProgress)
+                    return;
+                EnsureUiSyncContext();
+                try
+                {
+                    await RefreshActiveDocumentStatusAsync(isPeriodicPoll: true);
+                }
+                catch (Exception ex)
+                {
+                    // async void içinde yakalanmayan hata SOLIDWORKS sürecini düşürür.
+                    PdmLog.Error("Görev paneli periyodik durum yenilemesi başarısız.", ex);
+                }
+            };
+        }
+
+        private bool _refreshInProgress;
+
+        /// <summary>
+        /// Olaylar SOLIDWORKS'ün (MFC) mesaj döngüsünden gelir; orada WinForms senkronizasyon bağlamı kurulu olmayabilir.
+        /// Bağlam yoksa her await'ten sonra kod iş parçacığı havuzunda devam eder ve SOLIDWORKS COM çağrıları ile
+        /// WinForms kontrollerine yanlış iş parçacığından erişilir (log'daki "UI thread dışından" uyarıları).
+        /// Bu metot UI iş parçacığında çağrılır ve await'lerin tekrar buraya dönmesini garanti eder.
+        /// </summary>
+        private static void EnsureUiSyncContext()
+        {
+            if (!(System.Threading.SynchronizationContext.Current is WindowsFormsSynchronizationContext))
+                System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+        }
+
+        /// <summary>
+        /// Buton olayları async void'dir; içlerinden kaçan bir istisna SOLIDWORKS'ü çökertir.
+        /// Hepsi buradan geçer: hata loglanır ve kullanıcıya gösterilir.
+        /// </summary>
+        private async void RunSafe(string operation, Func<Task> action)
+        {
+            EnsureUiSyncContext();
+            try
+            {
+                await action();
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Görev paneli işlemi başarısız: {operation}", ex);
+                MessageBox.Show(
+                    $"{operation} sırasında beklenmeyen hata:\n\n{ex.Message}\n\nAyrıntılar: {PdmLog.LogFolder}",
+                    "PDM Bridge — Hata",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
         }
 
         public void AttachToSolidWorks(object swAppObj)
@@ -117,6 +174,7 @@ namespace PdmBridge.SwAddin.TaskPane
             _swAppObj = swAppObj;
             _docEvents = new DocumentEvents(swAppObj, _pipeClient);
             _pollTimer.Start();
+            EnsureUiSyncContext(); // ConnectToSW'den, UI iş parçacığında çağrılır
             _ = RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
         }
 
@@ -127,6 +185,23 @@ namespace PdmBridge.SwAddin.TaskPane
         }
 
         public async Task RefreshActiveDocumentStatusAsync(bool isPeriodicPoll)
+        {
+            if (_refreshInProgress)
+                return;
+
+            _refreshInProgress = true;
+            try
+            {
+                await RefreshActiveDocumentStatusCoreAsync(isPeriodicPoll);
+            }
+            finally
+            {
+                _refreshInProgress = false;
+            }
+        }
+
+        // ConfigureAwait(false) kullanılmaz: devam kodu SOLIDWORKS COM ve WinForms kontrollerine dokunuyor.
+        private async Task RefreshActiveDocumentStatusCoreAsync(bool isPeriodicPoll)
         {
             var activePath = SwHostHelper.GetActiveDocumentPath(_swAppObj);
             if (string.IsNullOrWhiteSpace(activePath))
@@ -174,35 +249,122 @@ namespace PdmBridge.SwAddin.TaskPane
                 _lblStateBadge.Text = $"{mainStatus.StateDisplay} | Rev {mainStatus.Revision} · v{mainStatus.Version} | {lockLabel}";
             }
 
-            _depsGrid.Rows.Clear();
-            foreach (var st in _currentRows)
+            RenderRows(docChanged);
+        }
+
+        /// <summary>
+        /// Tabloyu günceller. Periyodik yenileme (4 sn) kullanıcının seçimini bozmamalı:
+        ///  - Satırlar (dosyalar ve sıraları) aynıysa yalnızca hücre değerleri ve renkler yerinde güncellenir; seçim hiç değişmez.
+        ///  - Dosya listesi değiştiyse tablo yeniden kurulur, önceki seçim ve kaydırma konumu dosya yoluna göre geri yüklenir.
+        ///    Belge değiştiyse (başka montaja geçildi) seçim sıfırlanır.
+        /// </summary>
+        private void RenderRows(bool docChanged)
+        {
+            bool sameRows = !docChanged && _depsGrid.Rows.Count == _currentRows.Count;
+            for (int i = 0; sameRows && i < _currentRows.Count; i++)
             {
-                var lockWho = st.IsLockedByMe
-                    ? "Bende"
-                    : (st.IsLockedByOther ? st.LockOwnerDisplayName : "—");
+                sameRows = _depsGrid.Rows[i].Tag is IpcFileStatusDto old &&
+                           string.Equals(old.RelativePath, _currentRows[i].RelativePath, StringComparison.OrdinalIgnoreCase);
+            }
 
-                int idx = _depsGrid.Rows.Add(
-                    Path.GetFileName(st.RelativePath),
-                    $"Rev {st.Revision} · v{st.Version}",
-                    st.StateDisplay,
-                    lockWho);
+            if (sameRows)
+            {
+                for (int i = 0; i < _currentRows.Count; i++)
+                    ApplyRow(_depsGrid.Rows[i], _currentRows[i]);
+                return;
+            }
 
-                var row = _depsGrid.Rows[idx];
-                if (st.IsLockedByMe)
-                    row.DefaultCellStyle.BackColor = Color.FromArgb(225, 245, 225);
-                else if (st.IsLockedByOther)
-                    row.DefaultCellStyle.BackColor = Color.FromArgb(255, 235, 235);
+            var selectedBefore = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int firstVisible = 0;
+            if (!docChanged)
+            {
+                foreach (DataGridViewRow r in _depsGrid.SelectedRows)
+                {
+                    if (r.Tag is IpcFileStatusDto st)
+                        selectedBefore.Add(st.RelativePath);
+                }
+                try { if (_depsGrid.RowCount > 0) firstVisible = Math.Max(0, _depsGrid.FirstDisplayedScrollingRowIndex); }
+                catch (InvalidOperationException) { }
+            }
+
+            _depsGrid.SuspendLayout();
+            try
+            {
+                _depsGrid.Rows.Clear();
+                foreach (var st in _currentRows)
+                {
+                    int idx = _depsGrid.Rows.Add();
+                    ApplyRow(_depsGrid.Rows[idx], st);
+                }
+
+                if (selectedBefore.Count > 0)
+                {
+                    _depsGrid.ClearSelection();
+                    DataGridViewRow? firstSelected = null;
+                    foreach (DataGridViewRow r in _depsGrid.Rows)
+                    {
+                        if (r.Tag is IpcFileStatusDto st && selectedBefore.Contains(st.RelativePath))
+                        {
+                            r.Selected = true;
+                            firstSelected ??= r;
+                        }
+                    }
+                    // Hiçbiri kalmadıysa DataGridView'in varsayılanı (ilk satır) geçerli olsun.
+                    if (firstSelected == null && _depsGrid.RowCount > 0)
+                        _depsGrid.Rows[0].Selected = true;
+                }
+
+                if (_depsGrid.RowCount > 0)
+                {
+                    try { _depsGrid.FirstDisplayedScrollingRowIndex = Math.Min(firstVisible, _depsGrid.RowCount - 1); }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            finally
+            {
+                _depsGrid.ResumeLayout();
             }
         }
 
+        private static void ApplyRow(DataGridViewRow row, IpcFileStatusDto st)
+        {
+            var lockWho = st.IsLockedByMe
+                ? "Bende"
+                : (st.IsLockedByOther ? st.LockOwnerDisplayName : "—");
+
+            SetCell(row, 0, Path.GetFileName(st.RelativePath));
+            SetCell(row, 1, $"Rev {st.Revision} · v{st.Version}");
+            SetCell(row, 2, st.StateDisplay);
+            SetCell(row, 3, lockWho);
+            row.Tag = st;
+
+            var back = st.IsLockedByMe
+                ? Color.FromArgb(225, 245, 225)
+                : (st.IsLockedByOther ? Color.FromArgb(255, 235, 235) : Color.Empty);
+            if (row.DefaultCellStyle.BackColor != back)
+                row.DefaultCellStyle.BackColor = back;
+        }
+
+        /// <summary>Değer değişmediyse hücreye dokunma (gereksiz yeniden çizim ve titreme olmasın).</summary>
+        private static void SetCell(DataGridViewRow row, int col, string value)
+        {
+            if (!Equals(row.Cells[col].Value as string, value))
+                row.Cells[col].Value = value;
+        }
+
+        /// <summary>
+        /// İşlem yapılacak dosyalar: seçili satırlar (tablodaki sırayla); seçim yoksa aktif belge.
+        /// Satırın kendi kaydı kullanılır; indeksle eşleştirmek, yenileme arada listeyi değiştirdiyse yanlış dosyayı verirdi.
+        /// </summary>
         private List<IpcFileStatusDto> GetTargetStatuses()
         {
-            var list = new List<IpcFileStatusDto>();
-            foreach (DataGridViewRow row in _depsGrid.SelectedRows)
-            {
-                if (row.Index >= 0 && row.Index < _currentRows.Count)
-                    list.Add(_currentRows[row.Index]);
-            }
+            var list = _depsGrid.SelectedRows
+                .Cast<DataGridViewRow>()
+                .OrderBy(r => r.Index)
+                .Select(r => r.Tag as IpcFileStatusDto)
+                .Where(st => st != null)
+                .Cast<IpcFileStatusDto>()
+                .ToList();
             if (list.Count == 0 && _currentRows.Count > 0)
                 list.Add(_currentRows[0]);
             return list;
@@ -214,18 +376,66 @@ namespace PdmBridge.SwAddin.TaskPane
             if (targets.Count == 0)
                 return;
 
+            var paths = targets.Select(t => t.FullLocalPath).ToList();
+            paths.AddRange(await AskForAssemblyChildrenAsync(paths));
+
             var resp = await _pipeClient.SendAsync(new IpcRequest
             {
                 Command = IpcCommandType.CheckOut,
-                FilePaths = targets.Select(t => t.FullLocalPath).ToList()
+                FilePaths = paths
             });
 
             if (resp.Success)
                 SwHostHelper.SetActiveDocumentReadOnly(_swAppObj, false);
 
+            // Montajın içinde zaten yüklü olan parçalar salt-okunur açılmıştı; kilidi alınanları düzenlenebilir yap.
+            var lockedNow = resp.Success
+                ? paths
+                : resp.FileStatuses.Where(s => s.IsLockedByMe).Select(s => s.FullLocalPath).ToList();
+            foreach (var p in lockedNow)
+                SwHostHelper.SetDocumentReadOnly(_swAppObj, p, false);
+
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
             MessageBox.Show(resp.Message, "PDM Bridge — Check-out", MessageBoxButtons.OK,
                 resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+
+        /// <summary>
+        /// Seçilenler arasında montaj varsa, içindeki (tüm seviyelerdeki) kasa dosyalarını da check-out etmeyi sorar.
+        /// Referanslar SOLIDWORKS'ten canlı okunur; henüz check-in yapılmamış yeni parçalar da görülür ama kasada kaydı
+        /// olmadıkları için listeye girmez. "Evet" denirse eklenecek tam yolları döner.
+        /// </summary>
+        private async Task<List<string>> AskForAssemblyChildrenAsync(IReadOnlyList<string> selectedPaths)
+        {
+            var assemblies = selectedPaths.Where(AssemblyCheckOutPrompt.IsAssemblyPath).ToList();
+            if (assemblies.Count == 0)
+                return new List<string>();
+
+            var children = new List<string>();
+            foreach (var asm in assemblies)
+                children.AddRange(SwHostHelper.GetDocumentDependencies(_swAppObj, asm));
+            if (children.Count == 0)
+                return new List<string>();
+
+            var statusResp = await _pipeClient.SendAsync(new IpcRequest
+            {
+                Command = IpcCommandType.GetStatus,
+                FilePaths = children.Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+            });
+            if (!statusResp.Success)
+                return new List<string>();
+
+            var candidates = AssemblyCheckOutPrompt.Candidates(statusResp.FileStatuses, selectedPaths);
+            if (candidates.Count == 0)
+                return new List<string>();
+
+            var text = AssemblyCheckOutPrompt.BuildMessage(
+                assemblies, candidates, AssemblyCheckOutPrompt.LockedByOthers(statusResp.FileStatuses));
+            var answer = MessageBox.Show(text, AssemblyCheckOutPrompt.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+
+            return answer == DialogResult.Yes
+                ? candidates.Select(c => c.FullLocalPath).ToList()
+                : new List<string>();
         }
 
         public async Task RunCheckInAsync()
@@ -234,10 +444,22 @@ namespace PdmBridge.SwAddin.TaskPane
             if (string.IsNullOrWhiteSpace(activePath))
                 return;
 
-            var deps = SwHostHelper.GetDocumentDependencies(_swAppObj, activePath).ToList();
             var targets = GetTargetStatuses().Select(t => t.FullLocalPath).ToList();
 
-            string comment = PromptForText(
+            // Her dosyanın kendi referansları: "Kullanıldığı montajlar" listesi bunlardan kurulur. Montajın listesini
+            // seçili parçalara da yazmak, parçaları birbirinin içinde kullanılıyor gibi gösterirdi.
+            var depsByFile = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            var qtyByFile = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in targets)
+            {
+                depsByFile[t] = SwHostHelper.GetDocumentDependencies(_swAppObj, t).ToList();
+                // Detay penceresindeki "Adet" sütunu için; montaj açık değilse adet bilinmiyor kalır.
+                var qty = SwHostHelper.GetComponentQuantities(_swAppObj, t);
+                if (qty != null)
+                    qtyByFile[t] = qty;
+            }
+
+            string? comment = PromptForText(
                 "PDM Bridge — Check-in (Sürüm Yükle)",
                 "Yapılan değişikliği kısaca açıklayın:",
                 "SOLIDWORKS üzerinden check-in");
@@ -249,12 +471,17 @@ namespace PdmBridge.SwAddin.TaskPane
             {
                 Command = IpcCommandType.CheckIn,
                 FilePaths = targets,
-                ReferencePaths = deps,
+                ReferencePathsByFile = depsByFile,
+                ReferenceQuantitiesByFile = qtyByFile,
                 Comment = comment
             });
 
             if (resp.Success)
+            {
                 SwHostHelper.SetActiveDocumentReadOnly(_swAppObj, true);
+                foreach (var t in targets)
+                    SwHostHelper.SetDocumentReadOnly(_swAppObj, t, true);
+            }
 
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
             MessageBox.Show(resp.Message, "PDM Bridge — Check-in", MessageBoxButtons.OK,
@@ -295,7 +522,7 @@ namespace PdmBridge.SwAddin.TaskPane
                 ? WorkflowAction.SubmitForReview
                 : (first.State == WorkflowState.Kontrolde ? WorkflowAction.Approve : WorkflowAction.StartNewRevision);
 
-            string comment = PromptForText(
+            string? comment = PromptForText(
                 $"PDM Bridge — Durum Geçişi ({defaultAction})",
                 $"Seçili {targets.Count} dosya için '{defaultAction}' açıklaması girin:",
                 string.Empty);
@@ -321,21 +548,263 @@ namespace PdmBridge.SwAddin.TaskPane
                 resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
-        private async Task RunSimpleCommandAsync(IpcCommandType cmd)
+        public async Task RunUndoCheckOutAsync()
         {
             var targets = GetTargetStatuses();
             if (targets.Count == 0)
                 return;
 
+            var names = targets.Select(t => Path.GetFileName(t.RelativePath)).Take(8).ToList();
+            var list = string.Join("\n", names.Select(n => "  • " + n));
+            if (targets.Count > names.Count)
+                list += $"\n  … ve {targets.Count - names.Count} dosya daha";
+
+            var confirm = MessageBox.Show(
+                $"Aşağıdaki {targets.Count} dosya için check-out iptal edilecek ve Drive'daki son sürüm geri yüklenecek:\n\n" +
+                list + "\n\n" +
+                "Check-in yapmadığınız yerel değişiklikler dosyadan geri alınır. Değişmiş dosyaların bir kopyası " +
+                "aynı klasöre '<ad>.conflict-<kullanıcı>-<zaman>' olarak yedeklenir.\n\n" +
+                "Kaydedilmemiş SOLIDWORKS değişiklikleri yedeğe dahil DEĞİLDİR.\n\nDevam edilsin mi?",
+                "PDM Bridge — Undo Check-out Onayı",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+
+            if (confirm != DialogResult.Yes)
+                return;
+
             var resp = await _pipeClient.SendAsync(new IpcRequest
             {
-                Command = cmd,
+                Command = IpcCommandType.UndoCheckOut,
                 FilePaths = targets.Select(t => t.FullLocalPath).ToList()
             });
 
+            var activePath = SwHostHelper.GetActiveDocumentPath(_swAppObj);
+            if (resp.Success && !string.IsNullOrWhiteSpace(activePath) &&
+                targets.Any(t => string.Equals(t.FullLocalPath, activePath, StringComparison.OrdinalIgnoreCase)))
+            {
+                SwHostHelper.ReloadActiveDocument(_swAppObj, activePath!, readOnly: true);
+            }
+
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
-            MessageBox.Show(resp.Message, "PDM Bridge", MessageBoxButtons.OK,
+            MessageBox.Show(resp.Message, "PDM Bridge — Undo Check-out", MessageBoxButtons.OK,
                 resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+
+        /// <summary>
+        /// "Kasaya Al": açık montajı (ya da parçayı) ve bağlı olduğu tüm dosyaları toplar, her biri için kasada klasör önerir,
+        /// kullanıcı onaylayınca Pack and Go ile kasaya kopyalayıp linkler, kasadaki kopyayı açar ve isterse ilk check-in'i yapar.
+        /// </summary>
+        public async Task RunImportToVaultAsync()
+        {
+            // Periyodik durum yenilemesi, belge kapatılıp açılırken araya girmesin.
+            _pollTimer.Stop();
+            try
+            {
+                await RunImportToVaultCoreAsync();
+            }
+            finally
+            {
+                if (_swAppObj != null)
+                    _pollTimer.Start();
+            }
+        }
+
+        private async Task RunImportToVaultCoreAsync()
+        {
+            const string title = "PDM Bridge — Kasaya Al";
+            if (_swAppObj == null)
+                return;
+
+            var activePath = SwHostHelper.GetActiveDocumentPath(_swAppObj);
+            if (string.IsNullOrWhiteSpace(activePath))
+            {
+                MessageBox.Show("Önce kasaya almak istediğiniz montajı ya da parçayı açın (ve en az bir kez kaydedin).", title,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var kind = VaultImportPlanner.KindOf(activePath!);
+            if (kind != ImportFileKind.Assembly && kind != ImportFileKind.Part)
+            {
+                MessageBox.Show("Kasaya Al şimdilik montaj ve parçalar için çalışır (teknik resimler sonraki adımda).", title,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (SwHostHelper.IsActiveDocumentDirty(_swAppObj))
+            {
+                MessageBox.Show("Belgede kaydedilmemiş değişiklikler var. Önce kaydedin (Ctrl+S), sonra tekrar deneyin.", title,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var layout = await _pipeClient.SendAsync(new IpcRequest { Command = IpcCommandType.GetVaultLayout });
+            if (!layout.Success || string.IsNullOrWhiteSpace(layout.LocalVaultRoot))
+            {
+                MessageBox.Show("Kasa bilgisi alınamadı:\n" + layout.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var ctx = new VaultImportContext
+            {
+                LocalVaultRoot = layout.LocalVaultRoot,
+                FolderOptions = layout.VaultFolders,
+                ExistingFiles = layout.VaultFiles
+            };
+
+            ImportPlan plan;
+            var oldCursor = Cursor.Current;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                var sources = CollectReferenceTree(activePath!);
+                plan = VaultImportPlanner.BuildPlan(activePath!, sources, ctx);
+            }
+            finally
+            {
+                Cursor.Current = oldCursor;
+            }
+            PdmLog.Info($"Kasaya Al planı: {activePath} ({plan.Items.Count} dosya).");
+
+            if (plan.Items.All(i => i.Action == ImportAction.KeepInPlace))
+            {
+                MessageBox.Show("Bu belge ve bağlı olduğu tüm dosyalar zaten kasada.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            using (var dlg = new VaultImportForm(plan, ctx))
+            {
+                if (dlg.ShowDialog() != DialogResult.OK)
+                    return;
+            }
+
+            ImportExecutionResult result;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                result = VaultImportExecutor.Execute(_swAppObj, plan);
+            }
+            finally
+            {
+                Cursor.Current = oldCursor;
+            }
+
+            foreach (var w in result.Warnings)
+                PdmLog.Warn("Kasaya Al: " + w);
+            foreach (var e in result.Errors)
+                PdmLog.Error("Kasaya Al: " + e);
+
+            if (!result.Success)
+            {
+                MessageBox.Show(
+                    "Kasaya alma tamamlanamadı; kasaya kopyalanan dosyalar geri silindi, asıl dosyalarınıza dokunulmadı.\n\n" +
+                    string.Join("\n", result.Errors.Take(8)) +
+                    (result.Warnings.Count > 0 ? "\n\nUyarılar:\n" + string.Join("\n", result.Warnings.Take(5)) : string.Empty) +
+                    $"\n\nAyrıntılar: {PdmLog.LogFolder}",
+                    title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            var summary = $"{result.CopiedFiles.Count} dosya kasaya kopyalandı ve linklendi.\n" +
+                          (result.OpenedNewTopLevel
+                              ? $"Kasadaki kopya açıldı: {result.NewTopLevelPath}\n"
+                              : $"Kasadaki montaj: {result.NewTopLevelPath}\n") +
+                          (result.Warnings.Count > 0 ? "\nUyarılar:\n" + string.Join("\n", result.Warnings.Take(6)) + "\n" : string.Empty) +
+                          "\nYeni dosyalar şimdi Drive'a yüklensin mi (ilk check-in)?";
+
+            var answer = MessageBox.Show(summary, title, MessageBoxButtons.YesNo,
+                result.Warnings.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            if (answer == DialogResult.Yes)
+                await CheckInImportedAsync(plan);
+
+            await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
+        }
+
+        /// <summary>Montajdan başlayarak bütün referans ağacını (her dosyayı kullanan montajlarla birlikte) toplar.</summary>
+        private List<ImportSourceFile> CollectReferenceTree(string topPath)
+        {
+            var files = new Dictionary<string, ImportSourceFile>(StringComparer.OrdinalIgnoreCase);
+            var queue = new Queue<string>();
+            queue.Enqueue(topPath);
+            var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                if (!expanded.Add(current))
+                    continue;
+
+                foreach (var dep in SwHostHelper.GetDirectDependencies(_swAppObj, current, useSearchRules: true))
+                {
+                    if (string.Equals(dep, topPath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!files.TryGetValue(dep, out var src))
+                    {
+                        src = new ImportSourceFile { SourcePath = dep };
+                        files[dep] = src;
+                        queue.Enqueue(dep);
+                    }
+                    if (!src.ParentPaths.Contains(current, StringComparer.OrdinalIgnoreCase))
+                        src.ParentPaths.Add(current);
+                }
+            }
+
+            return files.Values.ToList();
+        }
+
+        /// <summary>Kasaya alınan yeni dosyalar için ilk check-in: önce parçalar, sonra alt montajlar, en son üst montaj.</summary>
+        private async Task CheckInImportedAsync(ImportPlan plan)
+        {
+            var top = Path.GetFileName(plan.TopLevelPath);
+            var failures = new List<string>();
+            int ok = 0;
+
+            foreach (var item in plan.CheckInOrder())
+            {
+                var full = plan.ToFullPath(item.FinalRelativePath!);
+                // Görev panelindeki check-in gibi tüm seviyeler (SOLIDWORKS GetDocumentDependencies2 traverse=true).
+                var refs = new List<string>();
+                var seen = new HashSet<ImportPlanItem>();
+                var stack = new Stack<ImportPlanItem>(plan.ChildrenOf(item));
+                while (stack.Count > 0)
+                {
+                    var c = stack.Pop();
+                    if (!seen.Add(c))
+                        continue;
+                    if (c.Action != ImportAction.Exclude && c.FinalRelativePath != null)
+                        refs.Add(plan.ToFullPath(c.FinalRelativePath!));
+                    foreach (var gc in plan.ChildrenOf(c))
+                        stack.Push(gc);
+                }
+
+                // Kasaya Al sonunda kasadaki üst montaj açılır; alt montajlar onunla birlikte yüklüdür, adetleri okunabilir.
+                var quantities = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+                var qty = SwHostHelper.GetComponentQuantities(_swAppObj, full);
+                if (qty != null)
+                    quantities[full] = qty;
+
+                var resp = await _pipeClient.SendAsync(new IpcRequest
+                {
+                    Command = IpcCommandType.CheckIn,
+                    FilePaths = new List<string> { full },
+                    ReferencePaths = refs,
+                    ReferenceQuantitiesByFile = quantities,
+                    Comment = $"Kasaya alındı ({top})"
+                });
+
+                if (resp.Success)
+                    ok++;
+                else
+                    failures.Add($"{item.TargetFileName}: {resp.Message}");
+            }
+
+            MessageBox.Show(
+                $"{ok} dosya Drive'a yüklendi." +
+                (failures.Count > 0 ? "\n\nYüklenemeyenler (Kasa Gezgini'nden tekrar check-in yapabilirsiniz):\n" + string.Join("\n", failures.Take(8)) : string.Empty),
+                "PDM Bridge — Kasaya Al",
+                MessageBoxButtons.OK,
+                failures.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
         }
 
         private async Task OpenHistoryOrExplorerAsync()

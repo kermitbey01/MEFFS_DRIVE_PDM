@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using PdmBridge.Agent.UI;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Vault;
 using PdmBridge.Ipc;
@@ -20,8 +21,13 @@ namespace PdmBridge.Agent
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            if (args.Length > 0 && !string.Equals(args[0], "--background", StringComparison.OrdinalIgnoreCase))
+            bool isCliVerb = args.Length > 0 && !string.Equals(args[0], "--background", StringComparison.OrdinalIgnoreCase);
+            PdmLog.Initialize(isCliVerb ? "cli" : "agent");
+            InstallGlobalExceptionLogging();
+
+            if (isCliVerb)
             {
+                PdmLog.Info($"CLI komutu: {args[0]} ({args.Length - 1} dosya)");
                 HandleCliVerbAsync(args).GetAwaiter().GetResult();
                 return;
             }
@@ -39,6 +45,27 @@ namespace PdmBridge.Agent
             Application.Run(new TrayApplicationContext(settings, openExplorer));
         }
 
+        private static void InstallGlobalExceptionLogging()
+        {
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (_, e) =>
+            {
+                PdmLog.Error("UI thread'de yakalanmamış hata.", e.Exception);
+                MessageBox.Show(
+                    $"Beklenmeyen bir hata oluştu:\n\n{e.Exception.Message}\n\nAyrıntılar log klasöründe:\n{PdmLog.LogFolder}",
+                    "PDM Bridge — Hata",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            };
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+                PdmLog.Error($"Yakalanmamış hata (sonlanıyor={e.IsTerminating}).", e.ExceptionObject as Exception);
+            TaskScheduler.UnobservedTaskException += (_, e) =>
+            {
+                PdmLog.Error("Gözlenmemiş Task hatası.", e.Exception);
+                e.SetObserved();
+            };
+        }
+
         private static async Task HandleCliVerbAsync(string[] args)
         {
             var verb = args[0].ToLowerInvariant();
@@ -49,6 +76,7 @@ namespace PdmBridge.Agent
                 case "checkout":
                 {
                     var paths = args.Skip(1).ToList();
+                    paths.AddRange(await AssemblyChildCheckOut.AskAsync(null, paths, r => client.SendAsync(r)));
                     var resp = await client.SendAsync(new IpcRequest
                     {
                         Command = IpcCommandType.CheckOut,
@@ -80,6 +108,9 @@ namespace PdmBridge.Agent
                 case "undo":
                 {
                     var paths = args.Skip(1).ToList();
+                    if (!UndoCheckOutConfirmation.Confirm(null, paths))
+                        return;
+
                     var resp = await client.SendAsync(new IpcRequest
                     {
                         Command = IpcCommandType.UndoCheckOut,
@@ -138,6 +169,27 @@ namespace PdmBridge.Agent
                         Command = IpcCommandType.ShowHistoryDialog,
                         FilePaths = paths
                     });
+                    break;
+                }
+
+                case "diag":
+                {
+                    // Salt-okunur Drive teşhisi; çalışan Agent'tan bağımsız, aynı Google girişini kullanır.
+                    bool noUi = args.Any(a => string.Equals(a, "--no-ui", StringComparison.OrdinalIgnoreCase));
+                    var settings = ClientSettings.LoadOrCreate();
+                    using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                    var reportPath = await PdmBridge.Agent.Diagnostics.DriveDiagnostics.RunAsync(settings, cts.Token);
+
+                    if (!noUi)
+                    {
+                        MessageBox.Show(
+                            $"Tanı raporu hazır:\n{reportPath}",
+                            "PDM Bridge — Tanı",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information);
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                            "explorer.exe", $"/select,\"{reportPath}\"") { UseShellExecute = true });
+                    }
                     break;
                 }
 

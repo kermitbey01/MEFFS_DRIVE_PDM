@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using PdmBridge.Core.Auth;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Remote;
 using PdmBridge.Core.State;
@@ -28,7 +29,9 @@ namespace PdmBridge.Agent
         private WorkflowEngine? _workflowEngine;
         private VaultSetup? _vaultSetup;
         private VaultBackupService? _backupService;
+        private MaintenanceService? _maintenanceService;
         private StorageMonitor? _storageMonitor;
+        private ReferenceIndex? _referenceIndex;
         private readonly PipeServer _pipeServer;
         private UserIdentity _currentUser;
 
@@ -49,7 +52,10 @@ namespace PdmBridge.Agent
         public WorkflowEngine? WorkflowEngine => _workflowEngine;
         public VaultSetup? VaultSetup => _vaultSetup;
         public VaultBackupService? BackupService => _backupService;
+        public MaintenanceService? MaintenanceService => _maintenanceService;
         public StorageMonitor? StorageMonitor => _storageMonitor;
+        /// <summary>Montaj ↔ parça kullanım dizini ("Bu montajda kullanılanlar" / "Kullanıldığı montajlar").</summary>
+        public ReferenceIndex? ReferenceIndex => _referenceIndex;
         public bool IsConnected => _remote != null && (_syncEngine == null || !_syncEngine.IsOffline);
 
         public AgentRuntime(ClientSettings settings)
@@ -105,9 +111,10 @@ namespace PdmBridge.Agent
             {
                 await _remote.RegisterUserAsync(_currentUser, ct).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex) when (!(ex is OperationCanceledException))
             {
-                // Ignore transient user registration errors
+                // Kullanıcı kaydı sadece rol ekranındaki listeyi besler; başarısızlık bağlantıyı engellememeli.
+                PdmLog.Warn($"Kullanıcı kaydı Drive'a yazılamadı ({_currentUser.Email}).", ex);
             }
 
             var loadedCfg = await _remote.TryLoadVaultConfigAsync(ct).ConfigureAwait(false);
@@ -128,9 +135,12 @@ namespace PdmBridge.Agent
                 }
                 else
                 {
+                    PdmLog.Warn($"Başlangıçta vault.json imza doğrulaması başarısız (imza sürümü {loadedCfg.SignatureVersion}).");
                     NotificationRaised?.Invoke(
                         this,
-                        "🚨 GÜVENLİK UYARISI: Drive'daki vault.json / rol dosyası Yönetici dijital imzası olmadan değiştirilmiş! Değişiklik reddedildi.");
+                        VaultSecurity.IsLegacySignature(loadedCfg)
+                            ? "⚠️ Drive'daki vault.json eski imza biçiminde ve reddedildi. Yöneticinin Kasa Ayarları'nı bir kez yeniden kaydetmesi gerekiyor."
+                            : "🚨 GÜVENLİK UYARISI: Drive'daki vault.json / rol dosyası Yönetici dijital imzası olmadan değiştirilmiş! Değişiklik reddedildi.");
                 }
             }
 
@@ -156,8 +166,16 @@ namespace PdmBridge.Agent
                 _clientSettings.LocalVaultPath,
                 _currentUser,
                 _vaultConfig);
+            _referenceIndex = new ReferenceIndex(
+                _remote,
+                _vaultConfig.SystemFolder,
+                Path.Combine(
+                    Path.GetDirectoryName(ClientSettings.DefaultStateDbPath) ?? string.Empty,
+                    $"refs-cache-{SafeFileToken(_clientSettings.VaultRootFolderId)}.json"));
+            _checkInService.ReferenceManifestSaved += (_, m) => _referenceIndex?.Upsert(m);
             _vaultSetup = new VaultSetup(_remote);
             _backupService = new VaultBackupService(_remote);
+            _maintenanceService = new MaintenanceService(_remote, _db);
             _storageMonitor = new StorageMonitor(_remote);
 
             _syncEngine?.Dispose();
@@ -175,11 +193,102 @@ namespace PdmBridge.Agent
                 _checkInService?.UpdateConfiguration(_vaultConfig, _currentUser);
                 _workflowEngine?.UpdateConfiguration(_vaultConfig, _currentUser);
                 SyncCompleted?.Invoke(this, sum);
+                if (!sum.IsOffline)
+                    _ = RefreshReferenceIndexSafeAsync();
             };
             _syncEngine.NotificationRaised += (s, msg) => NotificationRaised?.Invoke(this, msg);
 
             _syncEngine.StartBackgroundLoop();
             return true;
+        }
+
+        /// <summary>
+        /// Aynı istekteki dosyaları alttan üste sıralar: parçalar, sonra montajlar (az referanslı olan, yani alt montaj önce),
+        /// en son resimler. Ana montaj check-in'de alt dosyaların o anki sürümünü kaydeder; alt montaj ondan sonra yüklenirse
+        /// ana montaj daha check-in biter bitmez "güncellenmeli" görünürdü.
+        /// </summary>
+        private IEnumerable<string> OrderForCheckIn(IEnumerable<string> paths, Dictionary<string, List<string>> refsByFile)
+        {
+            int KindRank(string p)
+            {
+                switch (Path.GetExtension(p).ToLowerInvariant())
+                {
+                    case ".sldprt": return 0;
+                    case ".sldasm": return 1;
+                    case ".slddrw": return 2;
+                    default: return 0;
+                }
+            }
+
+            int RefCount(string p)
+            {
+                if (refsByFile.TryGetValue(p, out var own))
+                    return own.Count;
+                var rel = ToRelativePath(p);
+                var vf = string.IsNullOrEmpty(rel) ? null : _db.GetByRelativePath(rel!);
+                return vf == null ? 0 : _referenceIndex?.GetChildren(vf.FileId).Count ?? 0;
+            }
+
+            return paths
+                .Select((p, i) => (Path: p, Index: i))
+                .OrderBy(x => KindRank(x.Path))
+                .ThenBy(x => RefCount(x.Path))
+                .ThenBy(x => x.Index)
+                .Select(x => x.Path)
+                .ToList();
+        }
+
+        /// <summary>
+        /// Kasa Gezgini'nden (SOLIDWORKS'süz) montaj/resim check-in'inde referanslar okunamaz. Montajı SOLIDWORKS'te kaydeden
+        /// kullanıcı alt dosyaların son halini görmüş olduğundan, önceki liste bugünkü yollar ve sürümlerle yeniden yazılır;
+        /// böylece "güncellenmeli" işareti temizlenir ve "kullanılanlar" listesi kaybolmaz.
+        /// </summary>
+        private bool TryCarryOverReferences(string rel, out List<string> refs, out Dictionary<string, int>? quantities)
+        {
+            refs = new List<string>();
+            quantities = null;
+            if (!UI.FileUsageQuery.HasChildren(rel) || _referenceIndex == null)
+                return false;
+            var vf = _db.GetByRelativePath(rel);
+            var manifest = vf == null ? null : _referenceIndex.GetManifest(vf.FileId);
+            if (manifest == null || manifest.Dependencies.Count == 0)
+                return false;
+
+            quantities = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dep in manifest.Dependencies)
+            {
+                var current = string.IsNullOrEmpty(dep.FileId) ? null : _db.GetByFileId(dep.FileId);
+                var path = current?.RelativePath ?? dep.RelativePath;
+                if (string.IsNullOrEmpty(path))
+                    continue;
+                refs.Add(path);
+                if (dep.Quantity > 0)
+                    quantities[path] = dep.Quantity;
+            }
+            PdmLog.Info($"SOLIDWORKS'süz check-in: {rel} için önceki referans listesi ({refs.Count} dosya) güncel sürümlerle taşındı.");
+            return refs.Count > 0;
+        }
+
+        private async Task RefreshReferenceIndexSafeAsync()
+        {
+            var index = _referenceIndex;
+            if (index == null)
+                return;
+            try
+            {
+                index.UpdateSystemFolder(_vaultConfig.SystemFolder);
+                await index.RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Referans dizini yenilenemedi.", ex);
+            }
+        }
+
+        private static string SafeFileToken(string? value)
+        {
+            var token = new string((value ?? string.Empty).Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_').ToArray());
+            return string.IsNullOrEmpty(token) ? "default" : token;
         }
 
         public void ApplyUpdatedSettings(ClientSettings newSettings, VaultConfig? newVaultConfig = null)
@@ -196,6 +305,18 @@ namespace PdmBridge.Agent
         }
 
         public async Task<IpcResponse> HandleIpcRequestAsync(IpcRequest req, CancellationToken ct)
+        {
+            // GetStatus görev panelinden her 4 sn'de bir gelir; log'u şişirmesin diye sadece işlemler ölçülür.
+            if (req.Command == IpcCommandType.GetStatus)
+                return await HandleIpcRequestCoreAsync(req, ct).ConfigureAwait(false);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var resp = await HandleIpcRequestCoreAsync(req, ct).ConfigureAwait(false);
+            PdmLog.Info($"İşlem {req.Command} ({req.FilePaths?.Count ?? 0} dosya): {sw.ElapsedMilliseconds} ms, başarılı={resp.Success}.");
+            return resp;
+        }
+
+        private async Task<IpcResponse> HandleIpcRequestCoreAsync(IpcRequest req, CancellationToken ct)
         {
             var resp = new IpcResponse
             {
@@ -219,6 +340,14 @@ namespace PdmBridge.Agent
                 ShowHistoryRequested?.Invoke(this, target);
                 resp.Success = true;
                 resp.Message = "Geçmiş penceresi açıldı.";
+                return resp;
+            }
+
+            if (req.Command == IpcCommandType.GetVaultLayout)
+            {
+                BuildVaultLayout(resp);
+                resp.Success = true;
+                resp.Message = $"{resp.VaultFolders.Count} klasör, {resp.VaultFiles.Count} dosya.";
                 return resp;
             }
 
@@ -277,13 +406,34 @@ namespace PdmBridge.Agent
                             messages.Add($"{rel}: Kasada bulunamadı.");
                             continue;
                         }
-                        var res = await _lockService.TryAcquireAsync(vf, ct).ConfigureAwait(false);
-                        if (!res.IsSuccess) allOk = false;
-                        messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                        try
+                        {
+                            var res = await _lockService.TryAcquireAsync(vf, ct).ConfigureAwait(false);
+                            if (!res.IsSuccess) allOk = false;
+                            messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                        }
+                        catch (Exception ex) when (!(ex is OperationCanceledException))
+                        {
+                            allOk = false;
+                            PdmLog.Error($"Check-out başarısız: {rel}", ex);
+                            messages.Add($"{Path.GetFileName(rel)}: {ex.Message}");
+                        }
                     }
+                    _syncEngine.MarkLocksDirty();
                     PopulateFileStatuses(req.FilePaths, resp);
                     resp.Success = allOk;
                     resp.Message = string.Join("\n", messages);
+                    break;
+                }
+
+                case IpcCommandType.GetReferences:
+                {
+                    var refs = await CollectReferencesAsync(req.FilePaths, ct).ConfigureAwait(false);
+                    // Boş listeyle çağrılırsa PopulateFileStatuses kasadaki tüm dosyaları döndürür.
+                    if (refs.Count > 0)
+                        PopulateFileStatuses(refs, resp);
+                    resp.Success = true;
+                    resp.Message = $"{resp.FileStatuses.Count} referans.";
                     break;
                 }
 
@@ -296,20 +446,53 @@ namespace PdmBridge.Agent
                         return resp;
                     }
 
-                    var refRels = req.ReferencePaths
+                    List<string> ToRels(IEnumerable<string> paths) => paths
                         .Select(ToRelativePath)
                         .Where(r => !string.IsNullOrEmpty(r))
                         .Cast<string>()
                         .ToList();
+                    var sharedRefRels = ToRels(req.ReferencePaths);
+                    var byFile = new Dictionary<string, List<string>>(
+                        req.ReferencePathsByFile ?? new Dictionary<string, List<string>>(), StringComparer.OrdinalIgnoreCase);
 
-                    foreach (var rawPath in req.FilePaths)
+                    foreach (var rawPath in OrderForCheckIn(req.FilePaths, byFile))
                     {
                         var rel = ToRelativePath(rawPath);
                         if (string.IsNullOrEmpty(rel)) continue;
-                        var res = await _checkInService.CheckInAsync(rel!, req.Comment, refRels, ct).ConfigureAwait(false);
-                        if (!res.IsSuccess) allOk = false;
-                        messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                        bool refsKnown = byFile.ContainsKey(rawPath) || sharedRefRels.Count > 0;
+                        var refRels = byFile.TryGetValue(rawPath, out var own) ? ToRels(own) : sharedRefRels;
+                        Dictionary<string, int>? qtyRels = null;
+                        if (!refsKnown && TryCarryOverReferences(rel!, out var carried, out var carriedQty))
+                        {
+                            refRels = carried;
+                            qtyRels = carriedQty;
+                        }
+                        var qtyMap = req.ReferenceQuantitiesByFile?
+                            .FirstOrDefault(kv => string.Equals(kv.Key, rawPath, StringComparison.OrdinalIgnoreCase)).Value;
+                        if (qtyMap != null && qtyRels == null)
+                        {
+                            qtyRels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var kv in qtyMap)
+                            {
+                                var r = ToRelativePath(kv.Key);
+                                if (!string.IsNullOrEmpty(r))
+                                    qtyRels[r!] = kv.Value;
+                            }
+                        }
+                        try
+                        {
+                            var res = await _checkInService.CheckInAsync(rel!, req.Comment, refRels, ct, qtyRels).ConfigureAwait(false);
+                            if (!res.IsSuccess) allOk = false;
+                            messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                        }
+                        catch (Exception ex) when (!(ex is OperationCanceledException))
+                        {
+                            allOk = false;
+                            PdmLog.Error($"Check-in başarısız: {rel}", ex);
+                            messages.Add($"{Path.GetFileName(rel)}: {ex.Message}");
+                        }
                     }
+                    _syncEngine.MarkLocksDirty();
                     PopulateFileStatuses(req.FilePaths, resp);
                     resp.Success = allOk;
                     resp.Message = string.Join("\n", messages);
@@ -324,15 +507,19 @@ namespace PdmBridge.Agent
                         if (string.IsNullOrEmpty(rel)) continue;
                         try
                         {
-                            await _lockService.UndoCheckOutAsync(rel!, ct).ConfigureAwait(false);
-                            messages.Add($"{Path.GetFileName(rel)}: Check-out iptal edildi.");
+                            var undo = await _lockService.UndoCheckOutAsync(rel!, ct).ConfigureAwait(false);
+                            messages.Add(undo.ConflictBackupPath == null
+                                ? $"{Path.GetFileName(rel)}: Check-out iptal edildi."
+                                : $"{Path.GetFileName(rel)}: Check-out iptal edildi. Yerel değişiklikleriniz yedeklendi: {Path.GetFileName(undo.ConflictBackupPath)}");
                         }
                         catch (Exception ex)
                         {
                             allOk = false;
+                            PdmLog.Error($"Undo Check-out başarısız: {rel}", ex);
                             messages.Add($"{Path.GetFileName(rel)}: {ex.Message}");
                         }
                     }
+                    _syncEngine.MarkLocksDirty();
                     PopulateFileStatuses(req.FilePaths, resp);
                     resp.Success = allOk;
                     resp.Message = string.Join("\n", messages);
@@ -353,6 +540,7 @@ namespace PdmBridge.Agent
                         catch (Exception ex)
                         {
                             allOk = false;
+                            PdmLog.Error($"Son sürümü al başarısız: {rel}", ex);
                             messages.Add($"{Path.GetFileName(rel)}: {ex.Message}");
                         }
                     }
@@ -435,6 +623,71 @@ namespace PdmBridge.Agent
             return VaultPathResolver.Normalize(fullOrRelativePath);
         }
 
+        /// <summary>
+        /// Montajların son check-in'de Drive'a yazılan referans listelerini (refs/*_latest.json) toplar; alt montajların
+        /// listeleri de okunur. Kasa-göreli yollar döner; istenen montajların kendisi listede yer almaz.
+        /// Liste yoksa (hiç SOLIDWORKS'ten check-in yapılmamışsa) veya Drive'a ulaşılamazsa boş döner.
+        /// </summary>
+        private async Task<List<string>> CollectReferencesAsync(IEnumerable<string> assemblyPaths, CancellationToken ct)
+        {
+            const int maxAssemblies = 100;
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var queue = new Queue<string>();
+
+            foreach (var raw in assemblyPaths)
+            {
+                var rel = ToRelativePath(raw);
+                if (!string.IsNullOrEmpty(rel) && seen.Add(rel!))
+                    queue.Enqueue(rel!);
+            }
+
+            int visited = 0;
+            while (queue.Count > 0 && visited < maxAssemblies)
+            {
+                var rel = queue.Dequeue();
+                if (!AssemblyCheckOutPrompt.IsAssemblyPath(rel))
+                    continue;
+                var vf = _db.GetByRelativePath(rel);
+                if (vf == null || string.IsNullOrEmpty(vf.FileId))
+                    continue;
+                visited++;
+
+                // Önce yerel referans dizini (anında); yoksa Drive'daki listeyi oku.
+                IReadOnlyList<FileReferenceRecord> deps = _referenceIndex?.GetChildren(vf.FileId) ?? Array.Empty<FileReferenceRecord>();
+                if (deps.Count == 0)
+                {
+                    try
+                    {
+                        var manifest = await _remote!.GetReferenceManifestAsync(vf.FileId, null, ct).ConfigureAwait(false);
+                        if (manifest != null)
+                        {
+                            deps = manifest.Dependencies;
+                            _referenceIndex?.Upsert(manifest);
+                        }
+                    }
+                    catch (Exception ex) when (!(ex is OperationCanceledException))
+                    {
+                        PdmLog.Warn($"Montaj referansları okunamadı: {rel}", ex);
+                        continue;
+                    }
+                }
+
+                foreach (var dep in deps)
+                {
+                    // Dosya taşınmış olabilir: kayıtlı yol yerine FileId'nin bugünkü yolunu kullan.
+                    var current = string.IsNullOrEmpty(dep.FileId) ? null : _db.GetByFileId(dep.FileId);
+                    var depRel = ToRelativePath(current?.RelativePath ?? dep.RelativePath);
+                    if (string.IsNullOrEmpty(depRel) || !seen.Add(depRel!))
+                        continue;
+                    result.Add(depRel!);
+                    queue.Enqueue(depRel!);
+                }
+            }
+
+            return result;
+        }
+
         private void PopulateFileStatuses(IEnumerable<string> paths, IpcResponse resp)
         {
             var requested = paths?.ToList() ?? new List<string>();
@@ -473,6 +726,77 @@ namespace PdmBridge.Agent
                     });
                 }
             }
+        }
+
+        /// <summary>
+        /// "Kasaya Al" için kasa düzeni: dosya konabilecek klasörler (planlanan yapı + diskteki klasörler) ve mevcut dosyalar
+        /// (Drive'dakiler + yerelde olup henüz check-in yapılmamışlar). Sistem, sürüm arşivi ve çöp klasörleri hariç.
+        /// </summary>
+        private void BuildVaultLayout(IpcResponse resp)
+        {
+            var resolver = new VaultPathResolver(_vaultConfig);
+            var root = _clientSettings.LocalVaultPath;
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            bool Usable(string rel) =>
+                !string.IsNullOrEmpty(rel) &&
+                !resolver.IsSystemPath(rel) &&
+                !resolver.IsVersionArchivePath(rel) &&
+                !VaultPathResolver.IsLocalTrashPath(rel) &&
+                !rel.Split('/').Any(s => s.StartsWith(".", StringComparison.Ordinal));
+
+            void AddFolderChain(string relFolder)
+            {
+                var parts = VaultPathResolver.Normalize(relFolder).Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 1; i <= parts.Length; i++)
+                {
+                    var f = string.Join("/", parts.Take(i));
+                    if (Usable(f))
+                        folders.Add(f);
+                }
+            }
+
+            foreach (var f in resolver.BuildPlannedFolderStructure(includeDefaultSubfolders: true))
+                AddFolderChain(f);
+
+            foreach (var vf in _db.GetAllFiles())
+            {
+                if (!Usable(vf.RelativePath))
+                    continue;
+                files.Add(VaultPathResolver.Normalize(vf.RelativePath));
+                AddFolderChain(Path.GetDirectoryName(vf.RelativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty);
+            }
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
+                {
+                    var rootFull = Path.GetFullPath(root).TrimEnd('\\') + "\\";
+                    foreach (var dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories))
+                    {
+                        var rel = VaultPathResolver.Normalize(dir.Substring(rootFull.Length));
+                        if (Usable(rel))
+                            folders.Add(rel);
+                    }
+                    foreach (var ext in new[] { "*.sldprt", "*.sldasm", "*.slddrw" })
+                    {
+                        foreach (var file in Directory.EnumerateFiles(root, ext, SearchOption.AllDirectories))
+                        {
+                            var rel = VaultPathResolver.Normalize(file.Substring(rootFull.Length));
+                            if (Usable(rel) && !resolver.IsIgnored(rel))
+                                files.Add(rel);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Kasa klasörleri taranamadı (Kasaya Al).", ex);
+            }
+
+            resp.VaultFolders = folders.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+            resp.VaultFiles = files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         private IpcFileStatusDto MapToStatusDto(VaultFile vf)

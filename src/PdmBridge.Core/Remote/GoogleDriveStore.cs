@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -11,6 +12,7 @@ using System.Threading.Tasks;
 using Google;
 using Google.Apis.Drive.v3;
 using Google.Apis.Upload;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Vault;
 using DriveFile = Google.Apis.Drive.v3.Data.File;
@@ -22,11 +24,109 @@ namespace PdmBridge.Core.Remote
         private const string FolderMimeType = "application/vnd.google-apps.folder";
         private const string DefaultFileFields =
             "id,name,parents,mimeType,trashed,md5Checksum,size,modifiedTime,headRevisionId,appProperties";
+        private const string LockFileFields = "id,name,parents,createdTime,appProperties";
+        private const int MaxPageSize = 1000;
+        private const int HistoryDownloadParallelism = 6;
 
         private readonly DriveService _service;
         private readonly string _vaultRootFolderId;
-        private readonly string? _sharedDriveId;
+        private string? _sharedDriveId;
+
+        // Ayarlarda Shared Drive ID boşsa, kasa kökünün bağlı olduğu Shared Drive bir kez sorulup bulunur.
+        // Bulunmazsa sorgular "drive" kapsamı olmadan tüm kullanıcı Drive'ında çalışır: hem yavaş
+        // (kasayla ilgisiz dosyalar sayfalanır) hem de eksik (başkalarının yüklediği dosyalar gelmeyebilir).
+        private bool _driveScopeResolved;
+        private sealed class VaultJsonCache
+        {
+            public VaultJsonCache(string md5, string json) { Md5 = md5; Json = json; }
+            public string Md5 { get; }
+            public string Json { get; }
+        }
+
+        private volatile VaultJsonCache? _vaultJsonCache;
+        private readonly SemaphoreSlim _driveScopeGate = new SemaphoreSlim(1, 1);
+
+        // ---- Sunucu saati ----
+        // Bilgisayar saati kayık olabilir (ölçülen örnek: +13 sn). Drive'a yazılan zamanlar sunucu saatiyle alınır:
+        //  - kaba örnek: Drive yanıtının HTTP "Date" başlığı (1 sn çözünürlük), açılışta ve tam listelemede;
+        //  - hassas örnek: oluşturduğumuz kilit / geçmiş dosyasının sunucu createdTime değeri (ms çözünürlük).
+        private long _clockOffsetTicks;          // sunucu - yerel
+        private DateTime _lastPreciseSampleUtc = DateTime.MinValue;
+
+        public DateTime ServerUtcNow => DateTime.UtcNow.AddTicks(Interlocked.Read(ref _clockOffsetTicks));
+
+        /// <summary>Sunucu saati ile bu bilgisayarın saati arasındaki fark (pozitif: bilgisayar geride).</summary>
+        public TimeSpan ServerClockOffset => TimeSpan.FromTicks(Interlocked.Read(ref _clockOffsetTicks));
+
+        internal void RecordServerTimeSample(DateTime serverUtc, DateTime localSentUtc, DateTime localReceivedUtc, bool precise)
+        {
+            var roundTrip = localReceivedUtc - localSentUtc;
+            if (roundTrip < TimeSpan.Zero || roundTrip > TimeSpan.FromSeconds(10))
+                return; // Çok uzun süren istekten gelen örnek güvenilmez
+
+            // Kaba (Date başlığı) örnekler, yakın zamanda hassas örnek alındıysa onu ezmesin.
+            if (!precise && DateTime.UtcNow - _lastPreciseSampleUtc < TimeSpan.FromMinutes(30))
+                return;
+
+            var localMid = localSentUtc + TimeSpan.FromTicks(roundTrip.Ticks / 2);
+            var newOffset = serverUtc - localMid;
+            var oldOffset = TimeSpan.FromTicks(Interlocked.Exchange(ref _clockOffsetTicks, newOffset.Ticks));
+            if (precise)
+                _lastPreciseSampleUtc = DateTime.UtcNow;
+
+            if (Math.Abs((newOffset - oldOffset).TotalSeconds) >= 1)
+            {
+                PdmLog.Info($"Sunucu saat farkı güncellendi: {newOffset.TotalSeconds:+0.0;-0.0} sn " +
+                            $"({(newOffset < TimeSpan.Zero ? "bu bilgisayarın saati ileride" : "bu bilgisayarın saati geride")}; " +
+                            $"Drive'a yazılan zamanlar sunucu saatine göre düzeltiliyor).");
+            }
+        }
+
+        /// <summary>Tek bir hafif istekle (about) sunucu saatini HTTP Date başlığından okur. Hata fırlatmaz.</summary>
+        public async Task TryRefreshServerClockAsync(CancellationToken ct)
+        {
+            try
+            {
+                var sent = DateTime.UtcNow;
+                using var resp = await _service.HttpClient
+                    .GetAsync(_service.BaseUri + "about?fields=kind", ct)
+                    .ConfigureAwait(false);
+                var received = DateTime.UtcNow;
+
+                if (resp.Headers.Date.HasValue)
+                {
+                    // Date tam saniyeye kesilir; ortalama hatayı azaltmak için yarım saniye eklenir.
+                    RecordServerTimeSample(resp.Headers.Date.Value.UtcDateTime.AddMilliseconds(500), sent, received, precise: false);
+                }
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                PdmLog.Debug($"Sunucu saati okunamadı: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        /// <summary>Sorgularda kullanılan Shared Drive ID'si (ayardan ya da otomatik bulunan); My Drive ise null.</summary>
+        public string? EffectiveSharedDriveId => _sharedDriveId;
+
+        /// <summary>Teşhis: son tam listelemede Drive'ın döndürdüğü ham dosya sayısı (filtrelemeden önce).</summary>
+        public int LastTreeRawFileCount { get; private set; }
+
+        /// <summary>Teşhis: son tam listelemenin kaç sayfa sürdüğü.</summary>
+        public int LastTreePageCount { get; private set; }
         private string _systemFolderName;
+
+        // Bellek içi Drive ağacı aynası (id -> DriveFile). null = henüz yüklenmedi.
+        // ListTreeAsync ile baştan doldurulur, GetChangesAsync ile artımlı güncellenir.
+        private readonly object _treeGate = new object();
+        private Dictionary<string, DriveFile>? _treeById;
+
+        // Sistem klasörleri (locks/history/users) hiç silinmediği için ID'leri güvenle önbelleklenir.
+        private readonly ConcurrentDictionary<string, string> _systemFolderIds =
+            new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // Olay dosyaları değişmez (immutable); bir kez indirilen geçmiş kaydı tekrar indirilmez.
+        private readonly ConcurrentDictionary<string, HistoryEntry> _historyEventCache =
+            new ConcurrentDictionary<string, HistoryEntry>(StringComparer.Ordinal);
 
         public GoogleDriveStore(
             DriveService service,
@@ -48,9 +148,25 @@ namespace PdmBridge.Core.Remote
             if (cfgItem == null)
                 return null;
 
-            using var ms = new MemoryStream();
-            await DownloadAsync(cfgItem.FileId, ms, ct).ConfigureAwait(false);
-            var json = Encoding.UTF8.GetString(ms.ToArray());
+            // İçerik değişmediyse (aynı md5) tekrar indirme: her tam senkronda ~1 sn kazandırır.
+            // Her seferinde yeniden çözümlenir, böylece çağıranlar kendi kopyalarını değiştirebilir.
+            string json;
+            var cache = _vaultJsonCache;
+            if (cache != null &&
+                !string.IsNullOrEmpty(cfgItem.Md5Checksum) &&
+                string.Equals(cache.Md5, cfgItem.Md5Checksum, StringComparison.OrdinalIgnoreCase))
+            {
+                json = cache.Json;
+            }
+            else
+            {
+                using var ms = new MemoryStream();
+                await DownloadAsync(cfgItem.FileId, ms, ct).ConfigureAwait(false);
+                json = Encoding.UTF8.GetString(ms.ToArray());
+                if (!string.IsNullOrEmpty(cfgItem.Md5Checksum))
+                    _vaultJsonCache = new VaultJsonCache(cfgItem.Md5Checksum, json);
+            }
+
             var cfg = VaultConfig.FromJson(json);
             if (!string.IsNullOrWhiteSpace(cfg.SystemFolder))
                 _systemFolderName = cfg.SystemFolder;
@@ -111,8 +227,57 @@ namespace PdmBridge.Core.Remote
             return currentParentId;
         }
 
+        /// <summary>
+        /// Shared Drive ID ayarlanmamışsa kasa kök klasörünün driveId'sini bir kez sorar.
+        /// Hata olursa kapsam belirlenmemiş kalır ve bir sonraki çağrıda tekrar denenir.
+        /// </summary>
+        public async Task EnsureDriveScopeAsync(CancellationToken ct)
+        {
+            if (_driveScopeResolved)
+                return;
+
+            await _driveScopeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (_driveScopeResolved)
+                    return;
+
+                if (_sharedDriveId == null)
+                {
+                    var req = _service.Files.Get(_vaultRootFolderId);
+                    req.SupportsAllDrives = true;
+                    req.Fields = "id,driveId";
+                    var root = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+
+                    if (!string.IsNullOrEmpty(root?.DriveId))
+                    {
+                        _sharedDriveId = root!.DriveId;
+                        PdmLog.Info($"Kasa kökü bir Shared Drive'da; sorgular bu Drive ile sınırlandı (driveId={_sharedDriveId}).");
+                    }
+                    else
+                    {
+                        PdmLog.Info("Kasa kökü My Drive'da (Shared Drive değil); sorgular kullanıcı Drive'ında çalışacak.");
+                    }
+                }
+
+                _driveScopeResolved = true;
+
+                // İlk bağlantıda sunucu saatini de öğren (ilk geçmiş/kilit kaydı yazılmadan önce).
+                await TryRefreshServerClockAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                PdmLog.Warn("Kasa kökünün Shared Drive bilgisi alınamadı; bu çağrı kapsam sınırlaması olmadan devam ediyor.", ex);
+            }
+            finally
+            {
+                _driveScopeGate.Release();
+            }
+        }
+
         public async Task<string> GetStartPageTokenAsync(CancellationToken ct)
         {
+            await EnsureDriveScopeAsync(ct).ConfigureAwait(false);
             var req = _service.Changes.GetStartPageToken();
             req.SupportsAllDrives = true;
             if (!string.IsNullOrEmpty(_sharedDriveId))
@@ -124,52 +289,54 @@ namespace PdmBridge.Core.Remote
 
         public async Task<IReadOnlyList<RemoteItem>> ListTreeAsync(CancellationToken ct)
         {
-            var allFiles = new List<DriveFile>();
-            string? pageToken = null;
+            // Tam listeleme (açılış + 30 dk'da bir) sırasında saat farkı da tazelenir; paralel, ek bekleme yok.
+            var clockTask = TryRefreshServerClockAsync(ct);
+            var (allFiles, pages) = await ListFilesWithPagesAsync("trashed = false", DefaultFileFields, ct).ConfigureAwait(false);
+            await clockTask.ConfigureAwait(false);
+            LastTreeRawFileCount = allFiles.Count;
+            LastTreePageCount = pages;
+            return ReplaceTree(allFiles);
+        }
 
-            do
-            {
-                var req = _service.Files.List();
-                req.SupportsAllDrives = true;
-                req.IncludeItemsFromAllDrives = true;
-                if (!string.IsNullOrEmpty(_sharedDriveId))
-                {
-                    req.Corpora = "drive";
-                    req.DriveId = _sharedDriveId;
-                }
-                req.Q = "trashed = false";
-                req.Fields = $"nextPageToken, files({DefaultFileFields})";
-                req.PageSize = 500;
-                req.PageToken = pageToken;
-
-                var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
-                if (res.Files != null)
-                    allFiles.AddRange(res.Files);
-                pageToken = res.NextPageToken;
-            } while (!string.IsNullOrEmpty(pageToken));
-
-            var byId = allFiles.ToDictionary(f => f.Id, f => f);
-            var results = new List<RemoteItem>();
-
+        /// <summary>Ağaç önbelleğini verilen tam listeyle değiştirir (ağ çağrısı yok; testlerde de kullanılır).</summary>
+        internal IReadOnlyList<RemoteItem> ReplaceTree(IEnumerable<DriveFile> allFiles)
+        {
+            // ToDictionary yerine indexer: sayfalama sırasında değişen dosya iki sayfada görünebilir.
+            var byId = new Dictionary<string, DriveFile>(StringComparer.Ordinal);
             foreach (var f in allFiles)
             {
-                if (f.Id == _vaultRootFolderId)
-                    continue;
-
-                if (!TryBuildRelativePath(f, byId, out var relPath))
-                    continue;
-
-                results.Add(MapToRemoteItem(f, relPath));
+                if (f?.Id != null && f.Trashed != true)
+                    byId[f.Id] = f;
             }
 
-            return results;
+            lock (_treeGate)
+            {
+                _treeById = byId;
+                return BuildTreeItems(byId);
+            }
+        }
+
+        /// <summary>Test/teşhis: sistem klasör ID'sini önbelleğe elle koyar.</summary>
+        internal void SetSystemFolderIdForTest(string subFolder, string folderId) =>
+            _systemFolderIds[SystemFolderKey(subFolder)] = folderId;
+
+        public async Task<IReadOnlyList<RemoteItem>> GetCachedTreeAsync(CancellationToken ct)
+        {
+            lock (_treeGate)
+            {
+                if (_treeById != null)
+                    return BuildTreeItems(_treeById);
+            }
+
+            return await ListTreeAsync(ct).ConfigureAwait(false);
         }
 
         public async Task<ChangeBatch> GetChangesAsync(string pageToken, CancellationToken ct)
         {
+            await EnsureDriveScopeAsync(ct).ConfigureAwait(false);
             var batch = new ChangeBatch { NextPageToken = pageToken };
-            var tree = await ListTreeAsync(ct).ConfigureAwait(false);
-            var byId = tree.ToDictionary(i => i.FileId, i => i);
+            var changedById = new Dictionary<string, DriveFile>(StringComparer.Ordinal);
+            var removedIds = new List<string>();
 
             string? currentToken = pageToken;
             while (!string.IsNullOrEmpty(currentToken))
@@ -180,20 +347,25 @@ namespace PdmBridge.Core.Remote
                 if (!string.IsNullOrEmpty(_sharedDriveId))
                     req.DriveId = _sharedDriveId;
                 req.Fields = $"nextPageToken, newStartPageToken, changes(fileId, removed, file({DefaultFileFields}))";
-                req.PageSize = 200;
+                req.PageSize = MaxPageSize;
 
                 var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
                 if (res.Changes != null)
                 {
                     foreach (var ch in res.Changes)
                     {
-                        if (ch.Removed == true || ch.File?.Trashed == true)
+                        if (string.IsNullOrEmpty(ch.FileId))
+                            continue; // Shared drive'ın kendisiyle ilgili değişiklik (changeType=drive)
+
+                        if (ch.Removed == true || ch.File == null || ch.File.Trashed == true)
                         {
-                            batch.RemovedFileIds.Add(ch.FileId);
+                            changedById.Remove(ch.FileId);
+                            removedIds.Add(ch.FileId);
                         }
-                        else if (ch.File != null && byId.TryGetValue(ch.FileId, out var mapped))
+                        else
                         {
-                            batch.ChangedItems.Add(mapped);
+                            changedById[ch.FileId] = ch.File;
+                            removedIds.Remove(ch.FileId);
                         }
                     }
                 }
@@ -206,8 +378,113 @@ namespace PdmBridge.Core.Remote
                 currentToken = res.NextPageToken;
             }
 
+            ApplyChangeSet(batch, changedById, removedIds);
             return batch;
         }
+
+        /// <summary>
+        /// Changes feed'den okunan değişiklikleri ağaç önbelleğine uygular ve partiyi doldurur
+        /// (ağ çağrısı yok; testlerde de kullanılır).
+        /// </summary>
+        internal void ApplyChangeSet(ChangeBatch batch, Dictionary<string, DriveFile> changedById, IReadOnlyList<string> removedIds)
+        {
+            _systemFolderIds.TryGetValue(SystemFolderKey("locks"), out var locksFolderId);
+
+            lock (_treeGate)
+            {
+                var tree = _treeById;
+                bool locksChanged = false;
+
+                foreach (var id in removedIds)
+                {
+                    if (tree == null)
+                    {
+                        locksChanged = true; // Önbellek yok: silinen dosyanın kilit olup olmadığını bilemeyiz.
+                        continue;
+                    }
+
+                    if (tree.TryGetValue(id, out var old))
+                    {
+                        locksChanged |= locksFolderId == null || IsChildOf(old, locksFolderId);
+                        tree.Remove(id);
+                        batch.RemovedFileIds.Add(id);
+                    }
+                }
+
+                foreach (var f in changedById.Values)
+                    locksChanged |= locksFolderId == null || IsChildOf(f, locksFolderId);
+
+                if (tree != null)
+                {
+                    ApplyChangedFilesToTree(tree, changedById);
+
+                    var memo = new Dictionary<string, string?>(StringComparer.Ordinal);
+                    foreach (var f in changedById.Values)
+                    {
+                        if (f.Id != _vaultRootFolderId && TryResolvePath(f, tree, memo, out var relPath))
+                            batch.ChangedItems.Add(MapToRemoteItem(f, relPath));
+                    }
+                }
+                else
+                {
+                    foreach (var f in changedById.Values)
+                        batch.ChangedItems.Add(MapToRemoteItem(f, string.Empty));
+                }
+
+                batch.LocksChanged = locksChanged;
+            }
+        }
+
+        /// <summary>
+        /// Değişen dosyaları ağaca uygular. Sadece zaten ağaçta olan veya ebeveyni ağaçta/kökte olan
+        /// dosyalar eklenir (My Drive modunda kasayla ilgisiz dosyalar önbelleği şişirmesin diye).
+        /// Aynı partide hem klasör hem içeriği gelebileceği için ilerleme durana kadar tekrarlanır.
+        /// </summary>
+        private void ApplyChangedFilesToTree(Dictionary<string, DriveFile> tree, Dictionary<string, DriveFile> changedById)
+        {
+            var pending = changedById.Values.ToList();
+            bool progress = true;
+            while (pending.Count > 0 && progress)
+            {
+                progress = false;
+                for (int i = pending.Count - 1; i >= 0; i--)
+                {
+                    var f = pending[i];
+                    var parentId = f.Parents?.FirstOrDefault();
+                    bool belongs = tree.ContainsKey(f.Id) ||
+                                   f.Id == _vaultRootFolderId ||
+                                   (parentId != null && (parentId == _vaultRootFolderId || tree.ContainsKey(parentId)));
+                    if (!belongs)
+                        continue;
+
+                    tree[f.Id] = f;
+                    pending.RemoveAt(i);
+                    progress = true;
+                }
+            }
+        }
+
+        private List<RemoteItem> BuildTreeItems(Dictionary<string, DriveFile> byId)
+        {
+            var memo = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var results = new List<RemoteItem>(byId.Count);
+
+            foreach (var f in byId.Values)
+            {
+                if (f.Id == _vaultRootFolderId)
+                    continue;
+
+                if (!TryResolvePath(f, byId, memo, out var relPath))
+                    continue;
+
+                results.Add(MapToRemoteItem(f, relPath));
+            }
+
+            return results;
+        }
+
+        private static bool IsChildOf(DriveFile f, string folderId) =>
+            f.Parents != null && f.Parents.Contains(folderId);
 
         public async Task<RemoteItem?> GetFileItemAsync(string fileId, CancellationToken ct)
         {
@@ -365,41 +642,38 @@ namespace PdmBridge.Core.Remote
             return MapToRemoteItem(updated, updated.Name);
         }
 
+        // Contributor rolü dosya silemediği için bırakılan kilitler pdmLockActive=false olarak kalır.
+        // Bu yüzden filtre sunucu tarafında yapılır ve tüm sayfalar okunur; aksi halde locks/ klasörü
+        // büyüdükçe aktif kilit ilk sayfanın dışına düşer ve iki kişi aynı dosyayı check-out edebilir.
+        private const string ActiveLockClause =
+            "not appProperties has { key='pdmLockActive' and value='false' }";
+
         public async Task<IReadOnlyList<LockRecord>> ListLocksAsync(string fileId, CancellationToken ct)
         {
-            var locksFolderId = await EnsureFolderByPathAsync($"{_systemFolderName}/locks", ct).ConfigureAwait(false);
-            var req = _service.Files.List();
-            req.SupportsAllDrives = true;
-            req.IncludeItemsFromAllDrives = true;
-            req.Q = $"'{locksFolderId}' in parents and trashed = false and appProperties has {{ key='pdmLockTarget' and value='{EscapeQueryValue(fileId)}' }}";
-            req.Fields = "files(id,name,createdTime,appProperties)";
+            var locksFolderId = await GetSystemFolderIdAsync("locks", ct).ConfigureAwait(false);
+            var q = $"'{EscapeQueryValue(locksFolderId)}' in parents and trashed = false and {ActiveLockClause} " +
+                    $"and appProperties has {{ key='pdmLockTarget' and value='{EscapeQueryValue(fileId)}' }}";
 
-            var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
-            return res.Files?
-                       .Where(IsLockFileActive)
-                       .Select(MapToLockRecord)
-                       .OrderBy(l => l.CreatedTimeUtc)
-                       .ToList()
-                   ?? new List<LockRecord>();
+            var files = await ListFilesAsync(q, LockFileFields, ct).ConfigureAwait(false);
+            return ToOrderedLockRecords(files);
         }
 
         public async Task<IReadOnlyList<LockRecord>> ListAllLocksAsync(CancellationToken ct)
         {
-            var locksFolderId = await EnsureFolderByPathAsync($"{_systemFolderName}/locks", ct).ConfigureAwait(false);
-            var req = _service.Files.List();
-            req.SupportsAllDrives = true;
-            req.IncludeItemsFromAllDrives = true;
-            req.Q = $"'{locksFolderId}' in parents and trashed = false";
-            req.Fields = "files(id,name,createdTime,appProperties)";
+            var locksFolderId = await GetSystemFolderIdAsync("locks", ct).ConfigureAwait(false);
+            var q = $"'{EscapeQueryValue(locksFolderId)}' in parents and trashed = false and {ActiveLockClause}";
 
-            var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
-            return res.Files?
-                       .Where(IsLockFileActive)
-                       .Select(MapToLockRecord)
-                       .OrderBy(l => l.CreatedTimeUtc)
-                       .ToList()
-                   ?? new List<LockRecord>();
+            var files = await ListFilesAsync(q, LockFileFields, ct).ConfigureAwait(false);
+            return ToOrderedLockRecords(files);
         }
+
+        private static List<LockRecord> ToOrderedLockRecords(IEnumerable<DriveFile> files) =>
+            files
+                .Where(IsLockFileActive) // Sunucu filtresine ek savunma katmanı
+                .Select(MapToLockRecord)
+                .OrderBy(l => l.CreatedTimeUtc)
+                .ThenBy(l => l.LockId, StringComparer.Ordinal)
+                .ToList();
 
         private static bool IsLockFileActive(DriveFile f)
         {
@@ -414,8 +688,8 @@ namespace PdmBridge.Core.Remote
 
         public async Task<LockRecord> CreateLockAsync(string fileId, string relativePath, UserIdentity who, CancellationToken ct)
         {
-            var locksFolderId = await EnsureFolderByPathAsync($"{_systemFolderName}/locks", ct).ConfigureAwait(false);
-            var nowUtc = DateTime.UtcNow;
+            var locksFolderId = await GetSystemFolderIdAsync("locks", ct).ConfigureAwait(false);
+            var nowUtc = ServerUtcNow;
 
             var meta = new DriveFile
             {
@@ -433,16 +707,22 @@ namespace PdmBridge.Core.Remote
                 }
             };
 
-            using var emptyStream = new MemoryStream(Encoding.UTF8.GetBytes($"{who.Email}|{nowUtc:O}"));
-            var req = _service.Files.Create(meta, emptyStream, "text/plain");
+            // Kilit bilgisinin tamamı appProperties'te; içerik yüklemeye gerek yok. Medya yüklemesi
+            // (resumable: 2 HTTP isteği) yerine tek istekli, sadece meta veri içeren dosya oluşturulur.
+            // Tekrar deneme yapılmaz: sunucu dosyayı oluşturup yanıt kaybolursa ikinci kilit doğardı.
+            var req = _service.Files.Create(meta);
             req.SupportsAllDrives = true;
-            req.Fields = "id,name,createdTime,appProperties";
+            req.Fields = LockFileFields;
 
-            var progress = await req.UploadAsync(ct).ConfigureAwait(false);
-            if (progress.Status == UploadStatus.Failed)
-                throw progress.Exception ?? new IOException("Kilit dosyası oluşturulamadı.");
+            var sentUtc = DateTime.UtcNow;
+            var created = await req.ExecuteAsync(ct).ConfigureAwait(false)
+                          ?? throw new IOException("Kilit dosyası oluşturulamadı.");
+            if (created.CreatedTimeDateTimeOffset.HasValue)
+                RecordServerTimeSample(created.CreatedTimeDateTimeOffset.Value.UtcDateTime, sentUtc, DateTime.UtcNow, precise: true);
 
-            return MapToLockRecord(req.ResponseBody);
+            var record = MapToLockRecord(created);
+            PdmLog.Info($"Kilit oluşturuldu: {record.LockId} hedef={fileId} sahibi={who.Email} sunucuZamanı={record.CreatedTimeUtc:O}");
+            return record;
         }
 
         public async Task DeleteLockAsync(string lockId, CancellationToken ct)
@@ -461,6 +741,7 @@ namespace PdmBridge.Core.Remote
             {
                 // User has Shared Drive 'Contributor' role (cannot delete files on Drive!).
                 // Mark lock inactive via appProperties so Check-in / Undo Check-out succeeds cleanly!
+                PdmLog.Info($"Kilit silinemedi (403, muhtemelen Contributor rolü); pasif işaretleniyor: {lockId}");
                 var deactivateMeta = new DriveFile
                 {
                     AppProperties = new Dictionary<string, string>
@@ -474,56 +755,135 @@ namespace PdmBridge.Core.Remote
             }
         }
 
+        // Geçmiş: her olay history/ altında ayrı, değişmez küçük bir dosyadır
+        // (appProperties.pdmHistTarget = hedef dosya ID'si). Eski read-modify-write .jsonl yaklaşımında
+        // iki kişi aynı anda yazınca bir kayıt kayboluyordu; artık yazma sadece "create" olduğu için yarış yok.
+        // Eski {fileId}.jsonl dosyaları okunmaya devam eder (geriye dönük uyumluluk), ama artık yazılmaz.
         public async Task<IReadOnlyList<HistoryEntry>> GetHistoryAsync(string fileId, CancellationToken ct)
         {
-            var historyPath = $"{_systemFolderName}/history/{fileId}.jsonl";
-            var existing = await GetFileByRelativePathAsync(historyPath, ct).ConfigureAwait(false);
-            if (existing == null)
-                return Array.Empty<HistoryEntry>();
-
-            using var ms = new MemoryStream();
-            await DownloadAsync(existing.FileId, ms, ct).ConfigureAwait(false);
-            var content = Encoding.UTF8.GetString(ms.ToArray());
+            var historyFolderId = await GetSystemFolderIdAsync("history", ct).ConfigureAwait(false);
             var entries = new List<HistoryEntry>();
 
-            using var reader = new StringReader(content);
-            string? line;
-            while ((line = reader.ReadLine()) != null)
+            var q = $"'{EscapeQueryValue(historyFolderId)}' in parents and trashed = false " +
+                    $"and appProperties has {{ key='pdmHistTarget' and value='{EscapeQueryValue(fileId)}' }}";
+            var eventFiles = await ListFilesAsync(q, "id,name,createdTime", ct).ConfigureAwait(false);
+
+            using (var throttle = new SemaphoreSlim(HistoryDownloadParallelism, HistoryDownloadParallelism))
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                var entry = JsonSerializer.Deserialize<HistoryEntry>(line);
-                if (entry != null)
-                    entries.Add(entry);
+                var tasks = eventFiles.Select(async f =>
+                {
+                    if (_historyEventCache.TryGetValue(f.Id, out var cached))
+                        return cached;
+
+                    await throttle.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        using var ms = new MemoryStream();
+                        await DownloadAsync(f.Id, ms, ct).ConfigureAwait(false);
+                        var e = JsonSerializer.Deserialize<HistoryEntry>(Encoding.UTF8.GetString(ms.ToArray()));
+                        if (e != null)
+                        {
+                            // Olay zamanı = Drive'ın bu olay dosyasını oluşturduğu sunucu zamanı. Yazan bilgisayarın
+                            // saati kayık olsa bile (ör. +13 sn) geçmiş doğru zamanla ve doğru sırayla görünür.
+                            if (f.CreatedTimeDateTimeOffset.HasValue)
+                                e.TimestampUtc = f.CreatedTimeDateTimeOffset.Value.UtcDateTime;
+                            _historyEventCache[f.Id] = e;
+                        }
+                        return e;
+                    }
+                    catch (Exception ex) when (!(ex is OperationCanceledException))
+                    {
+                        PdmLog.Warn($"Geçmiş olay dosyası okunamadı: {f.Name} ({f.Id})", ex);
+                        return null;
+                    }
+                    finally
+                    {
+                        throttle.Release();
+                    }
+                }).ToList();
+
+                foreach (var e in await Task.WhenAll(tasks).ConfigureAwait(false))
+                {
+                    if (e != null)
+                        entries.Add(e);
+                }
             }
 
+            entries.AddRange(await ReadLegacyHistoryAsync(historyFolderId, fileId, ct).ConfigureAwait(false));
             return entries.OrderByDescending(e => e.TimestampUtc).ToList();
         }
 
         public async Task AppendHistoryAsync(string fileId, HistoryEntry entry, CancellationToken ct)
         {
-            var historyPath = $"{_systemFolderName}/history/{fileId}.jsonl";
-            var existing = await GetFileByRelativePathAsync(historyPath, ct).ConfigureAwait(false);
-            var builder = new StringBuilder();
+            var historyFolderId = await GetSystemFolderIdAsync("history", ct).ConfigureAwait(false);
+            var stamp = entry.TimestampUtc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture);
+            var eventType = entry.EventType ?? string.Empty;
+            if (eventType.Length > 60)
+                eventType = eventType.Substring(0, 60);
 
-            if (existing != null)
+            var meta = new DriveFile
             {
-                using var ms = new MemoryStream();
-                await DownloadAsync(existing.FileId, ms, ct).ConfigureAwait(false);
-                builder.Append(Encoding.UTF8.GetString(ms.ToArray()));
-                if (builder.Length > 0 && builder[builder.Length - 1] != '\n')
-                    builder.AppendLine();
+                Name = $"{fileId}_{stamp}_{Guid.NewGuid():N}.json",
+                Parents = new List<string> { historyFolderId },
+                AppProperties = new Dictionary<string, string>
+                {
+                    ["pdmHistTarget"] = fileId,
+                    ["pdmHistType"] = eventType
+                }
+            };
+
+            using var content = new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entry)));
+            var req = _service.Files.Create(meta, content, "application/json");
+            req.SupportsAllDrives = true;
+            req.Fields = "id,createdTime";
+
+            var sentUtc = DateTime.UtcNow;
+            var progress = await req.UploadAsync(ct).ConfigureAwait(false);
+            if (progress.Status == UploadStatus.Failed)
+                throw progress.Exception ?? new IOException($"Geçmiş kaydı yazılamadı: {fileId}");
+
+            var body = req.ResponseBody;
+            if (body?.CreatedTimeDateTimeOffset != null)
+            {
+                RecordServerTimeSample(body.CreatedTimeDateTimeOffset.Value.UtcDateTime, sentUtc, DateTime.UtcNow, precise: true);
+                entry.TimestampUtc = body.CreatedTimeDateTimeOffset.Value.UtcDateTime;
             }
 
-            builder.AppendLine(JsonSerializer.Serialize(entry));
-            using var uploadStream = new MemoryStream(Encoding.UTF8.GetBytes(builder.ToString()));
-            await CreateOrUpdateFileByPathAsync(
-                historyPath,
-                uploadStream,
-                WorkflowState.Calismada,
-                "00",
-                1,
-                entry.UserEmail,
-                ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(body?.Id))
+                _historyEventCache[body!.Id] = entry;
+        }
+
+        private async Task<IReadOnlyList<HistoryEntry>> ReadLegacyHistoryAsync(string historyFolderId, string fileId, CancellationToken ct)
+        {
+            var legacy = await FindChildAsync(historyFolderId, $"{fileId}.jsonl", onlyFolder: false, ct).ConfigureAwait(false);
+            if (legacy == null)
+                return Array.Empty<HistoryEntry>();
+
+            using var ms = new MemoryStream();
+            await DownloadAsync(legacy.Id, ms, ct).ConfigureAwait(false);
+            var entries = new List<HistoryEntry>();
+
+            using var reader = new StringReader(Encoding.UTF8.GetString(ms.ToArray()));
+            string? line;
+            int lineNo = 0;
+            while ((line = reader.ReadLine()) != null)
+            {
+                lineNo++;
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                try
+                {
+                    var entry = JsonSerializer.Deserialize<HistoryEntry>(line);
+                    if (entry != null)
+                        entries.Add(entry);
+                }
+                catch (JsonException ex)
+                {
+                    PdmLog.Warn($"Eski geçmiş dosyasında bozuk satır atlandı: {fileId}.jsonl satır {lineNo}", ex);
+                }
+            }
+
+            return entries;
         }
 
         public async Task<AssemblyReferenceManifest?> GetReferenceManifestAsync(string fileId, int? version, CancellationToken ct)
@@ -580,12 +940,12 @@ namespace PdmBridge.Core.Remote
                 return;
             }
 
-            var usersFolderId = await EnsureFolderByPathAsync($"{_systemFolderName}/users", ct).ConfigureAwait(false);
+            var usersFolderId = await GetSystemFolderIdAsync("users", ct).ConfigureAwait(false);
             var safeFileName = new string(user.Email.Trim().ToLowerInvariant()
                 .Select(c => char.IsLetterOrDigit(c) || c == '@' || c == '.' || c == '-' || c == '_' ? c : '_')
                 .ToArray()) + ".user";
 
-            var nowUtc = DateTime.UtcNow;
+            var nowUtc = ServerUtcNow;
             var props = new Dictionary<string, string>
             {
                 ["pdmUserEmail"] = user.Email.Trim(),
@@ -618,43 +978,36 @@ namespace PdmBridge.Core.Remote
 
         public async Task<IReadOnlyList<RegisteredUserRecord>> ListRegisteredUsersAsync(CancellationToken ct)
         {
-            var usersFolderId = await EnsureFolderByPathAsync($"{_systemFolderName}/users", ct).ConfigureAwait(false);
-            var req = _service.Files.List();
-            req.SupportsAllDrives = true;
-            req.IncludeItemsFromAllDrives = true;
-            req.Q = $"'{usersFolderId}' in parents and trashed = false";
-            req.Fields = "files(id,name,modifiedTime,appProperties)";
-            req.PageSize = 200;
-
-            var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            var usersFolderId = await GetSystemFolderIdAsync("users", ct).ConfigureAwait(false);
+            var files = await ListFilesAsync(
+                $"'{EscapeQueryValue(usersFolderId)}' in parents and trashed = false",
+                "id,name,modifiedTime,appProperties",
+                ct).ConfigureAwait(false);
             var list = new List<RegisteredUserRecord>();
 
-            if (res.Files != null)
+            foreach (var f in files)
             {
-                foreach (var f in res.Files)
+                var p = f.AppProperties;
+                var email = p != null && p.TryGetValue("pdmUserEmail", out var em) ? em : string.Empty;
+                if (string.IsNullOrWhiteSpace(email))
+                    continue;
+
+                var name = p != null && p.TryGetValue("pdmUserName", out var nm) ? nm : email;
+                var machine = p != null && p.TryGetValue("pdmUserMachine", out var mc) ? mc : string.Empty;
+                var dt = f.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.UtcNow;
+                if (p != null && p.TryGetValue("pdmUserLoginUtc", out var lu) &&
+                    DateTime.TryParse(lu, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedDt))
                 {
-                    var p = f.AppProperties;
-                    var email = p != null && p.TryGetValue("pdmUserEmail", out var em) ? em : string.Empty;
-                    if (string.IsNullOrWhiteSpace(email))
-                        continue;
-
-                    var name = p != null && p.TryGetValue("pdmUserName", out var nm) ? nm : email;
-                    var machine = p != null && p.TryGetValue("pdmUserMachine", out var mc) ? mc : string.Empty;
-                    var dt = f.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.UtcNow;
-                    if (p != null && p.TryGetValue("pdmUserLoginUtc", out var lu) &&
-                        DateTime.TryParse(lu, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedDt))
-                    {
-                        dt = parsedDt;
-                    }
-
-                    list.Add(new RegisteredUserRecord
-                    {
-                        Email = email,
-                        DisplayName = name,
-                        MachineName = machine,
-                        LastLoginUtc = dt
-                    });
+                    dt = parsedDt;
                 }
+
+                list.Add(new RegisteredUserRecord
+                {
+                    Email = email,
+                    DisplayName = name,
+                    MachineName = machine,
+                    LastLoginUtc = dt
+                });
             }
 
             return list.OrderBy(u => u.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
@@ -729,37 +1082,120 @@ namespace PdmBridge.Core.Remote
             return res.Files?.FirstOrDefault();
         }
 
-        private bool TryBuildRelativePath(DriveFile file, Dictionary<string, DriveFile> byId, out string relativePath)
+        /// <summary>
+        /// Dosyanın kasa köküne göre yolunu ebeveyn zincirinden çözer. <paramref name="memo"/> aynı
+        /// çağrı içinde klasör yollarını yeniden hesaplamamak için kullanılır (null = çözülemez).
+        /// </summary>
+        private bool TryResolvePath(
+            DriveFile file,
+            IReadOnlyDictionary<string, DriveFile> byId,
+            Dictionary<string, string?> memo,
+            out string relativePath)
         {
-            var parts = new Stack<string>();
+            var chain = new List<DriveFile>();
             var current = file;
-            var guard = 0;
+            string? prefix;
 
-            while (current != null && guard++ < 64)
+            while (true)
             {
-                parts.Push(current.Name);
+                if (memo.TryGetValue(current.Id, out var known))
+                {
+                    prefix = known;
+                    break;
+                }
+
+                chain.Add(current);
+                if (chain.Count > 64)
+                {
+                    prefix = null; // Döngü veya aşırı derin ağaç
+                    break;
+                }
+
                 var parentId = current.Parents?.FirstOrDefault();
                 if (string.IsNullOrEmpty(parentId))
                 {
-                    relativePath = string.Empty;
-                    return false;
+                    prefix = null;
+                    break;
                 }
 
                 if (parentId == _vaultRootFolderId)
                 {
-                    relativePath = string.Join("/", parts);
-                    return true;
+                    prefix = string.Empty;
+                    break;
                 }
 
-                if (!byId.TryGetValue(parentId!, out current))
+                if (!byId.TryGetValue(parentId!, out var parent))
                 {
-                    relativePath = string.Empty;
-                    return false;
+                    prefix = null;
+                    break;
                 }
+
+                current = parent;
             }
 
-            relativePath = string.Empty;
-            return false;
+            for (int i = chain.Count - 1; i >= 0; i--)
+            {
+                prefix = prefix == null
+                    ? null
+                    : (prefix.Length == 0 ? chain[i].Name : prefix + "/" + chain[i].Name);
+                memo[chain[i].Id] = prefix;
+            }
+
+            var resolved = memo[file.Id];
+            relativePath = resolved ?? string.Empty;
+            return resolved != null;
+        }
+
+        private async Task<List<DriveFile>> ListFilesAsync(string query, string fileFields, CancellationToken ct)
+        {
+            var (files, _) = await ListFilesWithPagesAsync(query, fileFields, ct).ConfigureAwait(false);
+            return files;
+        }
+
+        private async Task<(List<DriveFile> Files, int Pages)> ListFilesWithPagesAsync(string query, string fileFields, CancellationToken ct)
+        {
+            await EnsureDriveScopeAsync(ct).ConfigureAwait(false);
+
+            var all = new List<DriveFile>();
+            string? pageToken = null;
+            int pages = 0;
+
+            do
+            {
+                pages++;
+                var req = _service.Files.List();
+                req.SupportsAllDrives = true;
+                req.IncludeItemsFromAllDrives = true;
+                if (!string.IsNullOrEmpty(_sharedDriveId))
+                {
+                    req.Corpora = "drive";
+                    req.DriveId = _sharedDriveId;
+                }
+                req.Q = query;
+                req.Fields = $"nextPageToken, files({fileFields})";
+                req.PageSize = MaxPageSize;
+                req.PageToken = pageToken;
+
+                var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+                if (res.Files != null)
+                    all.AddRange(res.Files);
+                pageToken = res.NextPageToken;
+            } while (!string.IsNullOrEmpty(pageToken));
+
+            return (all, pages);
+        }
+
+        private string SystemFolderKey(string subFolder) => $"{_systemFolderName}/{subFolder}";
+
+        private async Task<string> GetSystemFolderIdAsync(string subFolder, CancellationToken ct)
+        {
+            var key = SystemFolderKey(subFolder);
+            if (_systemFolderIds.TryGetValue(key, out var cached))
+                return cached;
+
+            var id = await EnsureFolderByPathAsync(key, ct).ConfigureAwait(false);
+            _systemFolderIds[key] = id;
+            return id;
         }
 
         private static RemoteItem MapToRemoteItem(DriveFile f, string relativePath)
@@ -804,14 +1240,25 @@ namespace PdmBridge.Core.Remote
             };
         }
 
-        private static LockRecord MapToLockRecord(DriveFile f)
+        internal static LockRecord MapToLockRecord(DriveFile f)
         {
             var p = f.AppProperties;
-            var created = f.CreatedTimeDateTimeOffset?.UtcDateTime ?? DateTime.UtcNow;
-            if (p != null && p.TryGetValue("pdmLockUtc", out var utcStr) &&
-                DateTime.TryParse(utcStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedUtc))
+
+            // Sıralama Drive sunucusunun createdTime değerine göre yapılır. pdmLockUtc istemci saatidir;
+            // saati kayık bir bilgisayar yarışı kazanmasın diye sadece createdTime yoksa yedek olarak kullanılır.
+            DateTime created;
+            if (f.CreatedTimeDateTimeOffset.HasValue)
+            {
+                created = f.CreatedTimeDateTimeOffset.Value.UtcDateTime;
+            }
+            else if (p != null && p.TryGetValue("pdmLockUtc", out var utcStr) &&
+                     DateTime.TryParse(utcStr, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsedUtc))
             {
                 created = parsedUtc;
+            }
+            else
+            {
+                created = DateTime.MaxValue; // Zamanı bilinmeyen kilit hiçbir yarışı kazanamaz
             }
 
             return new LockRecord
@@ -866,15 +1313,35 @@ namespace PdmBridge.Core.Remote
                 {
                     return await operation().ConfigureAwait(false);
                 }
-                catch (GoogleApiException ex) when (
-                    attempt < 4 &&
-                    ((int)ex.HttpStatusCode == 429 || (int)ex.HttpStatusCode >= 500))
+                catch (GoogleApiException ex) when (attempt < 4 && IsRetryable(ex))
                 {
                     attempt++;
-                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                    int wait;
+                    lock (RetryJitter)
+                        wait = delayMs + RetryJitter.Next(0, 250);
+                    PdmLog.Warn($"Drive API geçici hata ({(int)ex.HttpStatusCode} {FirstReason(ex)}); {wait} ms sonra tekrar deneniyor ({attempt}/4).");
+                    await Task.Delay(wait, ct).ConfigureAwait(false);
                     delayMs *= 2;
                 }
             }
         }
+
+        private static readonly Random RetryJitter = new Random();
+
+        private static bool IsRetryable(GoogleApiException ex)
+        {
+            var code = (int)ex.HttpStatusCode;
+            if (code == 429 || code >= 500)
+                return true;
+
+            // Drive kota aşımını 403 + rateLimitExceeded/userRateLimitExceeded olarak da döndürür.
+            var reason = FirstReason(ex);
+            return code == 403 &&
+                   (string.Equals(reason, "rateLimitExceeded", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(reason, "userRateLimitExceeded", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string FirstReason(GoogleApiException ex) =>
+            ex.Error?.Errors?.FirstOrDefault()?.Reason ?? string.Empty;
     }
 }

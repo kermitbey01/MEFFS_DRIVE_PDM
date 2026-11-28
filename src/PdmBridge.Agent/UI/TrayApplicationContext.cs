@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Threading;
 using System.Windows.Forms;
 using PdmBridge.Agent.Shell;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Vault;
 
 namespace PdmBridge.Agent.UI
@@ -36,6 +37,7 @@ namespace PdmBridge.Agent.UI
                 using var af = new SetupAndAdminForm(_runtime);
                 af.ShowDialog();
             });
+            menu.Items.Add("📄 Log Klasörünü Aç", null, (_, __) => LogFolderOpener.Open());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("❌ Çıkış", null, (_, __) => ExitThread());
 
@@ -86,8 +88,11 @@ namespace PdmBridge.Agent.UI
                     if (string.IsNullOrEmpty(rel)) return;
                     var vf = _runtime.Db.GetByRelativePath(rel!);
                     if (vf == null) return;
-                    var hf = new HistoryForm(_runtime, vf);
-                    hf.Show();
+
+                    // Ayrı, sahipsiz bir pencere açmak yerine Kasa Gezgini'nde dosyanın geçmişini aç.
+                    // (Sahipsiz pencere, Gezgin küçültülünce de ekranda kalıyordu.)
+                    ShowExplorer();
+                    _explorerForm?.ExpandHistoryFor(vf.RelativePath);
                 }, null);
             };
 
@@ -113,6 +118,7 @@ namespace PdmBridge.Agent.UI
                 }
                 catch (Exception ex)
                 {
+                    PdmLog.Error("Google Drive bağlantısı başlatılamadı.", ex);
                     _trayIcon.ShowBalloonTip(5000, "PDM Drive Bridge Bağlantı Uyarısı", ex.Message, ToolTipIcon.Warning);
                 }
             }

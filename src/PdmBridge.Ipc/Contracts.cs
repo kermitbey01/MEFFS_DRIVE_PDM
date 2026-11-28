@@ -15,14 +15,32 @@ namespace PdmBridge.Ipc
         GetHistory = 6,
         SyncNow = 7,
         ShowHistoryDialog = 8,
-        ShowExplorerWindow = 9
+        ShowExplorerWindow = 9,
+        /// <summary>"Kasaya Al" için: kasanın klasör listesi ve mevcut dosyaları (çevrimdışı da çalışır).</summary>
+        GetVaultLayout = 10,
+        /// <summary>
+        /// Montajların son check-in'de kaydedilen referansları (alt montajlar dahil, tüm seviyeler).
+        /// FileStatuses'ta referans verilen kasa dosyalarının durumu döner; montajların kendisi dönmez.
+        /// </summary>
+        GetReferences = 11
     }
 
     public sealed class IpcRequest
     {
         public IpcCommandType Command { get; set; }
         public List<string> FilePaths { get; set; } = new List<string>();
+        /// <summary>
+        /// Check-in: tek dosya gönderilirken onun referansları. Birden çok dosya varsa <see cref="ReferencePathsByFile"/>
+        /// kullanılmalı; aksi halde aynı liste her dosyaya yazılır.
+        /// </summary>
         public List<string> ReferencePaths { get; set; } = new List<string>();
+        /// <summary>Check-in: dosya başına referanslar (anahtar: FilePaths'teki yol). Varsa ReferencePaths'in yerine geçer.</summary>
+        public Dictionary<string, List<string>> ReferencePathsByFile { get; set; } = new Dictionary<string, List<string>>();
+        /// <summary>
+        /// Check-in: dosya başına referans adetleri (anahtar: FilePaths'teki yol → referans yolu → adet).
+        /// Montaj SOLIDWORKS'te açıkken bileşenler sayılarak doldurulur; yoksa adet "bilinmiyor" kaydedilir.
+        /// </summary>
+        public Dictionary<string, Dictionary<string, int>> ReferenceQuantitiesByFile { get; set; } = new Dictionary<string, Dictionary<string, int>>();
         public string Comment { get; set; } = string.Empty;
         public WorkflowAction TransitionAction { get; set; }
     }
@@ -56,6 +74,10 @@ namespace PdmBridge.Ipc
         public string LocalVaultRoot { get; set; } = string.Empty;
         public List<IpcFileStatusDto> FileStatuses { get; set; } = new List<IpcFileStatusDto>();
         public List<HistoryEntry> HistoryEntries { get; set; } = new List<HistoryEntry>();
+        /// <summary>GetVaultLayout: dosya konabilecek kasa klasörleri (kasa köküne göre, "/" ile).</summary>
+        public List<string> VaultFolders { get; set; } = new List<string>();
+        /// <summary>GetVaultLayout: kasadaki dosyalar (kasa köküne göre, "/" ile).</summary>
+        public List<string> VaultFiles { get; set; } = new List<string>();
     }
 
     public static class IpcPipeNames

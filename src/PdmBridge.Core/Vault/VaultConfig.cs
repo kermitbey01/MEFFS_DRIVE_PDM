@@ -49,6 +49,12 @@ namespace PdmBridge.Core.Vault
         public string? AdminPublicKeyXml { get; set; }
         public string? AdminSignature { get; set; }
 
+        /// <summary>
+        /// İmza payload biçimi. JSON'da yoksa 0 (eski, kısmi kapsamlı imza) kabul edilir.
+        /// Güncel biçim <see cref="VaultSecurity.CurrentSignatureVersion"/>.
+        /// </summary>
+        public int SignatureVersion { get; set; }
+
         public Dictionary<string, SubteamConfig> Subteams { get; set; } =
             new Dictionary<string, SubteamConfig>(StringComparer.OrdinalIgnoreCase);
 

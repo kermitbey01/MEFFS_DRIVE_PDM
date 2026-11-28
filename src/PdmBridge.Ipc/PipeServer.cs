@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using PdmBridge.Core.Diagnostics;
 
 namespace PdmBridge.Ipc
 {
@@ -38,8 +39,9 @@ namespace PdmBridge.Ipc
                 _cts?.Dispose();
                 _cts = null;
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn("IPC sunucusu durdurulurken hata.", ex);
             }
         }
 
@@ -67,10 +69,18 @@ namespace PdmBridge.Ipc
                     server?.Dispose();
                     break;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    PdmLog.Warn($"IPC bağlantısı kabul edilemedi ({_pipeName}).", ex);
                     server?.Dispose();
-                    await Task.Delay(250, ct).ConfigureAwait(false);
+                    try
+                    {
+                        await Task.Delay(250, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -103,6 +113,7 @@ namespace PdmBridge.Ipc
                 }
                 catch (Exception ex)
                 {
+                    PdmLog.Error("IPC isteği işlenirken hata.", ex);
                     try
                     {
                         var err = new IpcResponse { Success = false, Message = ex.Message };
@@ -110,8 +121,10 @@ namespace PdmBridge.Ipc
                         await writer.WriteLineAsync(JsonSerializer.Serialize(err)).ConfigureAwait(false);
                         await writer.FlushAsync().ConfigureAwait(false);
                     }
-                    catch
+                    catch (Exception writeEx)
                     {
+                        // İstemci bağlantıyı kapatmış olabilir.
+                        PdmLog.Debug($"IPC hata yanıtı gönderilemedi: {writeEx.GetType().Name}: {writeEx.Message}");
                     }
                 }
             }

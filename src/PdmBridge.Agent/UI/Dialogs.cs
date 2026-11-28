@@ -5,8 +5,10 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
+using PdmBridge.Shared.UI;
 using PdmBridge.Agent.Shell;
 using PdmBridge.Core.Auth;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Vault;
 
@@ -23,6 +25,11 @@ namespace PdmBridge.Agent.UI
 
         public CheckInDialog(IEnumerable<string> paths)
         {
+            HoverTips.Install(this); // Yerleşik ipuçları pencere değişince asılı kalıyordu
+            // Kodla çizilen formlarda ölçek bilgisi yoksa %125/%150 ekranlarda yazılar büyür ama sabit piksel boyutları büyümez.
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+
             Text = "PDM Bridge — Check-in (Yeni Sürüm Yükle)";
             Size = new Size(560, 420);
             StartPosition = FormStartPosition.CenterParent;
@@ -105,6 +112,11 @@ namespace PdmBridge.Agent.UI
 
         public TransitionDialog(WorkflowAction defaultAction = WorkflowAction.SubmitForReview)
         {
+            HoverTips.Install(this); // Yerleşik ipuçları pencere değişince asılı kalıyordu
+            // Kodla çizilen formlarda ölçek bilgisi yoksa %125/%150 ekranlarda yazılar büyür ama sabit piksel boyutları büyümez.
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+
             Text = "PDM Bridge — Durum ve Revizyon Geçişi";
             Size = new Size(520, 310);
             StartPosition = FormStartPosition.CenterParent;
@@ -177,6 +189,11 @@ namespace PdmBridge.Agent.UI
 
         public HistoryForm(AgentRuntime runtime, VaultFile vaultFile)
         {
+            HoverTips.Install(this); // Yerleşik ipuçları pencere değişince asılı kalıyordu
+            // Kodla çizilen formlarda ölçek bilgisi yoksa %125/%150 ekranlarda yazılar büyür ama sabit piksel boyutları büyümez.
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+
             _runtime = runtime;
             _vaultFile = vaultFile;
 
@@ -260,6 +277,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"Geçmiş yüklenemedi: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -290,6 +308,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"İndirme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -330,6 +349,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"Montaj paketi indirilemedi: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -345,6 +365,11 @@ namespace PdmBridge.Agent.UI
 
         public StorageForm(AgentRuntime runtime)
         {
+            HoverTips.Install(this); // Yerleşik ipuçları pencere değişince asılı kalıyordu
+            // Kodla çizilen formlarda ölçek bilgisi yoksa %125/%150 ekranlarda yazılar büyür ama sabit piksel boyutları büyümez.
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+
             _runtime = runtime;
             Text = "PDM Bridge — Google Drive Depolama Paneli (500 GB)";
             Size = new Size(840, 560);
@@ -446,6 +471,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 _lblSummary.Text = $"Hata: {ex.Message}";
             }
         }
@@ -508,11 +534,17 @@ namespace PdmBridge.Agent.UI
 
         public SetupAndAdminForm(AgentRuntime runtime)
         {
+            HoverTips.Install(this); // Yerleşik ipuçları pencere değişince asılı kalıyordu
+            // Kodla çizilen formlarda ölçek bilgisi yoksa %125/%150 ekranlarda yazılar büyür ama sabit piksel boyutları büyümez.
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+
             _runtime = runtime;
             var cs = runtime.ClientSettings;
 
             Text = "PDM Bridge — Bağlantı, Klasör Yapısı (vault.json) ve Yönetici Ayarları";
-            Size = new Size(820, 600);
+            Size = new Size(1000, 700);
+            MinimumSize = new Size(840, 600);
             StartPosition = FormStartPosition.CenterParent;
 
             var tabs = new TabControl { Dock = DockStyle.Fill };
@@ -630,10 +662,13 @@ namespace PdmBridge.Agent.UI
                 Text = _runtime.VaultConfig.ToJson()
             };
 
+            // Düğme metinleri uzun; pencere dar kalırsa alt satıra sarılıp kesilmesin diye çubuk içeriğe göre büyür.
             var bottomVaultBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Bottom,
-                Height = 46,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true,
                 Padding = new Padding(8, 6, 8, 6)
             };
 
@@ -688,6 +723,7 @@ namespace PdmBridge.Agent.UI
                 }
                 catch (Exception ex)
                 {
+                    PdmLog.Error(ex);
                     MessageBox.Show(this, ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             };
@@ -942,6 +978,7 @@ namespace PdmBridge.Agent.UI
                 }
                 catch (Exception ex)
                 {
+                    PdmLog.Error(ex);
                     MessageBox.Show(this, $"Yedekleme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 finally
@@ -1013,8 +1050,9 @@ namespace PdmBridge.Agent.UI
                     var list = await _runtime.Remote.ListRegisteredUsersAsync(CancellationToken.None);
                     _registeredUsers = list.ToList();
                 }
-                catch
+                catch (Exception ex)
                 {
+                    PdmLog.Warn("Kayıtlı kullanıcı listesi Drive'dan alınamadı; rol ekranı yerel bilgiyle gösteriliyor.", ex);
                 }
             }
             RefreshRolesUi();
@@ -1186,12 +1224,24 @@ namespace PdmBridge.Agent.UI
             if (_runtime.Remote != null)
             {
                 await _runtime.Remote.SaveVaultConfigAsync(cfg, CancellationToken.None);
-                MessageBox.Show(this, successMessage + "\n(Drive üzerindeki .pdmbridge/vault.json dosyasına kaydedildi.)", "Rol Güncellendi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowInfo(successMessage + "\n(Drive üzerindeki .pdmbridge/vault.json dosyasına kaydedildi.)", "Rol Güncellendi");
             }
             else
             {
-                MessageBox.Show(this, successMessage + "\n(Drive bağlantısı kurulduğunda Drive'a otomatik yazılacak.)", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowInfo(successMessage + "\n(Drive bağlantısı kurulduğunda Drive'a otomatik yazılacak.)", "Bilgi");
             }
+        }
+
+        /// <summary>
+        /// Drive'a kayıt sürerken pencere kapatılabiliyor; kapanmış pencereyi sahip göstermek
+        /// ObjectDisposedException fırlatıyordu. Pencere kapandıysa mesaj sahipsiz gösterilir.
+        /// </summary>
+        private void ShowInfo(string text, string caption)
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated)
+                MessageBox.Show(text, caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else
+                MessageBox.Show(this, text, caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void RefreshAdminPermissionsUi()
@@ -1254,6 +1304,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"Paket oluşturulamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -1314,6 +1365,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"Bağlantı kurulamadı:\n{ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -1345,6 +1397,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"JSON format hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -1384,6 +1437,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"vault.json okunamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
@@ -1493,6 +1547,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"Klasör oluşturma/güncelleme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -1518,6 +1573,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, $"Kilitler alınamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -1550,6 +1606,7 @@ namespace PdmBridge.Agent.UI
             }
             catch (Exception ex)
             {
+                PdmLog.Error(ex);
                 MessageBox.Show(this, ex.Message, "Yetki / İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }

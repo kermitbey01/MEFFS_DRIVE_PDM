@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Remote;
 using PdmBridge.Core.State;
@@ -69,6 +70,12 @@ namespace PdmBridge.Core.Vault
         };
     }
 
+    public sealed class UndoCheckOutResult
+    {
+        /// <summary>Yerel dosya Drive'dakinden farklıysa alınan .conflict-* yedeğinin tam yolu; yoksa null.</summary>
+        public string? ConflictBackupPath { get; set; }
+    }
+
     public sealed class LockService
     {
         private readonly IRemoteStore _remote;
@@ -104,7 +111,12 @@ namespace PdmBridge.Core.Vault
                 return LockResult.NotFound(file?.RelativePath ?? string.Empty);
 
             // Layer 1: Pre-check existing locks, state, and latest revision
-            var existing = await _remote.ListLocksAsync(file.FileId, ct).ConfigureAwait(false);
+            // (iki bağımsız Drive sorgusu paralel gönderilir)
+            var existingTask = _remote.ListLocksAsync(file.FileId, ct);
+            var remoteItemTask = _remote.GetFileItemAsync(file.FileId, ct);
+            await Task.WhenAll(existingTask, remoteItemTask).ConfigureAwait(false);
+
+            var existing = existingTask.Result;
             if (existing.Count > 0)
             {
                 var first = existing
@@ -121,7 +133,7 @@ namespace PdmBridge.Core.Vault
                 return LockResult.HeldBy(first);
             }
 
-            var remoteItem = await _remote.GetFileItemAsync(file.FileId, ct).ConfigureAwait(false);
+            var remoteItem = remoteItemTask.Result;
             if (remoteItem == null)
                 return LockResult.NotFound(file.RelativePath);
 
@@ -160,7 +172,12 @@ namespace PdmBridge.Core.Vault
             return LockResult.Acquired(mine);
         }
 
-        public async Task UndoCheckOutAsync(string relativePath, CancellationToken ct)
+        /// <summary>
+        /// Check-out'u iptal eder ve Drive'daki sürümü geri yükler. Yerel dosya Drive'dakinden farklıysa
+        /// ezilmeden önce yanına .conflict-* yedeği alınır; yedek yolu sonuçta döner.
+        /// Onay (kullanıcıya sorma) çağıran UI'nin sorumluluğundadır.
+        /// </summary>
+        public async Task<UndoCheckOutResult> UndoCheckOutAsync(string relativePath, CancellationToken ct)
         {
             var norm = VaultPathResolver.Normalize(relativePath);
             var vf = _db.GetByRelativePath(norm)
@@ -177,20 +194,47 @@ namespace PdmBridge.Core.Vault
             if (myLocks.Count == 0)
                 throw new InvalidOperationException("Bu dosya sizde check-out durumunda değil.");
 
-            foreach (var l in myLocks)
-                await _remote.DeleteLockAsync(l.LockId, ct).ConfigureAwait(false);
-
-            // Re-download clean remote version and set read-only
+            var result = new UndoCheckOutResult();
             var remoteItem = await _remote.GetFileItemAsync(vf.FileId, ct).ConfigureAwait(false);
             var fullPath = Path.Combine(_localVaultRoot, norm.Replace('/', Path.DirectorySeparatorChar));
+            var tempPath = fullPath + ".pdmtemp";
+
+            // 1) Önce Drive sürümünü geçici dosyaya indir: indirme başarısız olursa kilit ve yerel dosya yerinde kalır.
             if (remoteItem != null)
             {
-                var tempPath = fullPath + ".pdmtemp";
+                if (File.Exists(tempPath))
+                {
+                    SyncEngine.SetFileReadOnly(tempPath, false);
+                    File.Delete(tempPath);
+                }
                 using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
                     await _remote.DownloadAsync(vf.FileId, fs, ct).ConfigureAwait(false);
                 }
+            }
 
+            // 2) Yerel değişiklik varsa ezmeden önce yedekle.
+            if (remoteItem != null && File.Exists(fullPath))
+            {
+                var localMd5 = SyncEngine.ComputeFileMd5(fullPath);
+                var remoteMd5 = SyncEngine.ComputeFileMd5(tempPath);
+                if (!string.Equals(localMd5, remoteMd5, StringComparison.OrdinalIgnoreCase))
+                {
+                    var backupPath = SyncEngine.BuildConflictFilePath(fullPath, _identity.EffectiveName);
+                    File.Copy(fullPath, backupPath, overwrite: false);
+                    SyncEngine.SetFileReadOnly(backupPath, false);
+                    result.ConflictBackupPath = backupPath;
+                    PdmLog.Info($"Undo Check-out öncesi yerel değişiklik yedeklendi: {norm} -> {backupPath}");
+                }
+            }
+
+            // 3) Kilitleri bırak.
+            foreach (var l in myLocks)
+                await _remote.DeleteLockAsync(l.LockId, ct).ConfigureAwait(false);
+
+            // 4) Temiz Drive sürümünü yerine koy ve salt-okunur yap.
+            if (remoteItem != null)
+            {
                 if (File.Exists(fullPath))
                 {
                     SyncEngine.SetFileReadOnly(fullPath, false);
@@ -219,7 +263,7 @@ namespace PdmBridge.Core.Vault
 
             await _remote.AppendHistoryAsync(vf.FileId, new HistoryEntry
             {
-                TimestampUtc = DateTime.UtcNow,
+                TimestampUtc = _remote.ServerUtcNow,
                 EventType = "UndoCheckOut",
                 Version = vf.Version,
                 Revision = vf.Revision,
@@ -227,8 +271,12 @@ namespace PdmBridge.Core.Vault
                 ToState = vf.State,
                 UserEmail = _identity.Email,
                 UserDisplayName = _identity.EffectiveName,
-                Comment = "Check-out iptal edildi (yerel değişiklikler geri alındı)."
+                Comment = result.ConflictBackupPath == null
+                    ? "Check-out iptal edildi."
+                    : $"Check-out iptal edildi (yerel değişiklikler yedeklendi: {Path.GetFileName(result.ConflictBackupPath)})."
             }, ct).ConfigureAwait(false);
+
+            return result;
         }
 
         public async Task ForceUnlockAsync(string fileId, string reason, bool isAdmin, CancellationToken ct)
@@ -253,7 +301,7 @@ namespace PdmBridge.Core.Vault
 
             await _remote.AppendHistoryAsync(fileId, new HistoryEntry
             {
-                TimestampUtc = DateTime.UtcNow,
+                TimestampUtc = _remote.ServerUtcNow,
                 EventType = "ForceUnlock",
                 Version = vf?.Version ?? 1,
                 Revision = vf?.Revision ?? "00",

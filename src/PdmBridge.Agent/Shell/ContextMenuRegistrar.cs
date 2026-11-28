@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Win32;
+using PdmBridge.Core.Diagnostics;
 
 namespace PdmBridge.Agent.Shell
 {
@@ -37,8 +38,9 @@ namespace PdmBridge.Agent.Shell
             {
                 Registry.CurrentUser.DeleteSubKeyTree(ShellRootKeyPath, throwOnMissingSubKey: false);
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn("Gezgin sağ-tık menüsü kaldırılamadı.", ex);
             }
         }
 
@@ -55,8 +57,9 @@ namespace PdmBridge.Agent.Shell
                 else
                     runKey.DeleteValue(AppRunValueName, throwOnMissingValue: false);
             }
-            catch
+            catch (Exception ex)
             {
+                PdmLog.Warn($"Windows ile başlatma ayarı uygulanamadı (enable={enable}).", ex);
             }
         }
 

@@ -32,7 +32,7 @@ namespace PdmBridge.Core.Vault
         public async Task<StorageReport> BuildReportAsync(VaultConfig config, CancellationToken ct)
         {
             var resolver = new VaultPathResolver(config);
-            var tree = await _remote.ListTreeAsync(ct).ConfigureAwait(false);
+            var tree = await _remote.GetCachedTreeAsync(ct).ConfigureAwait(false);
             var files = tree.Where(i => !i.IsFolder && !i.IsTrashed).ToList();
 
             var report = new StorageReport
