@@ -17,7 +17,9 @@ namespace PdmBridge.Core.Vault
         NotCheckedOutByMe = 1,
         RevisionConflict = 2,
         NamingRuleViolation = 3,
-        LocalFileNotFound = 4
+        LocalFileNotFound = 4,
+        /// <summary>Dosya Drive'daki son sürümle birebir aynı: yeni sürüm oluşturulmadı, sadece kilit bırakıldı.</summary>
+        NoChanges = 5
     }
 
     public sealed class CheckInResult
@@ -27,7 +29,7 @@ namespace PdmBridge.Core.Vault
         public string? ConflictBackupPath { get; set; }
         public string Message { get; set; } = string.Empty;
 
-        public bool IsSuccess => Outcome == CheckInOutcome.Success;
+        public bool IsSuccess => Outcome == CheckInOutcome.Success || Outcome == CheckInOutcome.NoChanges;
     }
 
     public sealed class CheckInService
@@ -69,6 +71,51 @@ namespace PdmBridge.Core.Vault
                 _identity = identity;
         }
 
+        /// <summary>
+        /// Değişmemiş dosyanın check-in'i: yükleme yok, sürüm artmaz. Kilit bırakılır, dosya salt-okunur olur ve
+        /// geçmişe kilidin değişiklik olmadan bırakıldığı yazılır (Undo Check-out ile aynı olay türü).
+        /// </summary>
+        private async Task<CheckInResult> ReleaseUnchangedAsync(
+            VaultFile vf, LockRecord myLock, RemoteItem remoteItem, string fullLocalPath, string localMd5, CancellationToken ct)
+        {
+            await _remote.DeleteLockAsync(myLock.LockId, ct).ConfigureAwait(false);
+            SyncEngine.SetFileReadOnly(fullLocalPath, true);
+
+            var headRev = string.IsNullOrEmpty(remoteItem.HeadRevisionId) ? localMd5 : remoteItem.HeadRevisionId;
+            var fi = new FileInfo(fullLocalPath);
+            vf.BaseRevisionId = headRev;
+            vf.RemoteRevisionId = headRev;
+            vf.Md5 = localMd5;
+            vf.LocalMtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            vf.Size = fi.Length;
+            vf.LockId = string.Empty;
+            vf.LockOwnerEmail = string.Empty;
+            vf.LockOwnerDisplayName = string.Empty;
+            vf.LockMachine = string.Empty;
+            vf.Status = LocalSyncStatus.Synced;
+            _db.UpsertFile(vf);
+
+            await _remote.AppendHistoryAsync(vf.FileId, new HistoryEntry
+            {
+                TimestampUtc = _remote.ServerUtcNow,
+                EventType = "UndoCheckOut",
+                Version = vf.Version,
+                Revision = vf.Revision,
+                FromState = vf.State,
+                ToState = vf.State,
+                UserEmail = _identity.Email,
+                UserDisplayName = _identity.EffectiveName,
+                Comment = "Check-in: dosya değişmemişti, yeni sürüm oluşturulmadı; kilit bırakıldı."
+            }, ct).ConfigureAwait(false);
+
+            return new CheckInResult
+            {
+                Outcome = CheckInOutcome.NoChanges,
+                UpdatedFile = vf,
+                Message = $"Değişiklik yok: yeni sürüm oluşturulmadı (v{vf.Version} olarak kaldı), kilit bırakıldı."
+            };
+        }
+
         public async Task<CheckInResult> CheckInAsync(
             string relativePath,
             string comment,
@@ -100,6 +147,7 @@ namespace PdmBridge.Core.Vault
 
             var vf = _db.GetByRelativePath(norm);
             bool isFirstUpload = vf == null || string.IsNullOrEmpty(vf.FileId);
+            LockRecord? myLock = null;
 
             if (!isFirstUpload)
             {
@@ -120,6 +168,7 @@ namespace PdmBridge.Core.Vault
                             : $"Bu dosya '{winner.OwnerDisplayName}' tarafından kilitli."
                     };
                 }
+                myLock = winner;
 
                 // Layer 3: Verify head revision matches BaseRevisionId before uploading
                 var remoteItem = await _remote.GetFileItemAsync(vf.FileId, ct).ConfigureAwait(false);
@@ -143,6 +192,16 @@ namespace PdmBridge.Core.Vault
                             ConflictBackupPath = conflictPath,
                             Message = $"Drive'daki sürüm siz çalışırken değişmiş! Veri kaybını önlemek için dosyanız '{Path.GetFileName(conflictPath)}' olarak yedeklendi."
                         };
+                    }
+
+                    // Değişmemiş dosya: içerik (MD5) Drive'daki son sürümle birebir aynıysa yeni sürüm oluşturma, sadece
+                    // kilidi bırak. "Ne olur ne olmaz" diye check-out edilip dokunulmayan parçalar sürüm atlatıp onları
+                    // kullanan montajları gereksiz yere "güncellenmeli" (turuncu) yapmasın.
+                    if (!string.IsNullOrEmpty(remoteItem.Md5Checksum))
+                    {
+                        var localMd5 = SyncEngine.ComputeFileMd5(fullLocalPath);
+                        if (string.Equals(localMd5, remoteItem.Md5Checksum, StringComparison.OrdinalIgnoreCase))
+                            return await ReleaseUnchangedAsync(vf, myLock!, remoteItem, fullLocalPath, localMd5, ct).ConfigureAwait(false);
                     }
                 }
             }

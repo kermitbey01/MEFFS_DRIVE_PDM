@@ -41,6 +41,16 @@ namespace PdmBridge.Agent.UI
         private int _thumbRequest;
         private ReferenceIndex? _subscribedIndex;
 
+        // ── Sürümler sekmesi ──
+        private readonly TabControl _tabs;
+        private readonly TabPage _tabVersions;
+        private readonly DataGridView _versionsGrid;
+        private readonly Label _versionsStatus;
+        private readonly Button _btnOpenVersion;
+        private string? _versionsLoadedKey;      // "fileId|sürüm": aynı dosya/sürüm için tekrar yükleme
+        private int _versionsRequest;            // dosya değişince eski yükleme sonuçları atılır
+        private int _highlightAfterVersion;      // montajdaki turuncu satırdan gelindiyse: bu sürümden yeniler vurgulanır
+
         public FileDetailsForm(AgentRuntime runtime, Action<string> showInMainGrid, Action<VaultFile> openInSolidWorks)
         {
             _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
@@ -122,7 +132,7 @@ namespace PdmBridge.Agent.UI
                 Padding = new Padding(10, 0, 10, 0),
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = Color.FromArgb(110, 110, 110),
-                Text = "Çift tıkla (veya Enter): o dosyanın detaylarına git.   ← Geri: önceki dosyaya dön."
+                Text = "Kullanım: çift tıkla → o dosyanın detaylarına git.   Sürümler: çift tıkla → o sürümü aç.   ← Geri: önceki dosya."
             };
 
             // Parçadan toplam kaç adet gerektiği (en üst montajlara göre); kullanılmıyorsa gizli.
@@ -149,7 +159,30 @@ namespace PdmBridge.Agent.UI
                 Visible = false
             };
 
-            Controls.Add(_split);
+            // ── Sürümler sekmesi: her check-in'in notu, önizlemesi; seçili sürüm açılabilir ──
+            var versionsBar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 38, Padding = new Padding(0, 4, 0, 0) };
+            _btnOpenVersion = new Button { Text = "Seçili sürümü aç", AutoSize = true, Height = 28, Enabled = false };
+            _btnOpenVersion.Click += async (_, __) => await OpenSelectedVersionAsync();
+            _versionsStatus = new Label { AutoSize = true, Margin = new Padding(10, 8, 0, 0), ForeColor = Color.FromArgb(90, 90, 90) };
+            versionsBar.Controls.Add(_btnOpenVersion);
+            versionsBar.Controls.Add(_versionsStatus);
+            _versionsGrid = VersionsGrid();
+            _tabVersions = new TabPage("Sürümler") { Padding = new Padding(10, 4, 10, 4) };
+            _tabVersions.Controls.Add(_versionsGrid);
+            _tabVersions.Controls.Add(versionsBar);
+
+            var tabUsage = new TabPage("Kullanım");
+            tabUsage.Controls.Add(_split);
+            _tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(14, 4) };
+            _tabs.TabPages.Add(tabUsage);
+            _tabs.TabPages.Add(_tabVersions);
+            _tabs.SelectedIndexChanged += (_, __) =>
+            {
+                if (_tabs.SelectedTab == _tabVersions)
+                    _ = EnsureVersionsLoadedAsync();
+            };
+
+            Controls.Add(_tabs);
             Controls.Add(hint);
             Controls.Add(_need);
             Controls.Add(_outdated);
@@ -172,18 +205,27 @@ namespace PdmBridge.Agent.UI
                 var img = _thumb.Image;
                 _thumb.Image = null;
                 img?.Dispose();
+                ClearVersionsGrid();
             };
             Shown += (_, __) => _split.SplitterDistance = Math.Max(80, _split.Height / 2);
         }
 
-        /// <summary>Dosyanın detaylarını göster. push=true: önceki dosya "Geri" yığınına eklenir.</summary>
-        public void ShowFile(VaultFile file, bool push = true)
+        /// <summary>
+        /// Dosyanın detaylarını göster. push=true: önceki dosya "Geri" yığınına eklenir.
+        /// highlightAfterVersion &gt; 0: montajdaki turuncu (değişmiş) satırdan gelindi; Sürümler sekmesi açılır ve
+        /// montajın kullandığı sürümden sonraki sürümler (yani montajı etkileyen değişiklikler) vurgulanır.
+        /// </summary>
+        public void ShowFile(VaultFile file, bool push = true, int highlightAfterVersion = 0)
         {
             if (push && _file != null && !string.Equals(_file.RelativePath, file.RelativePath, StringComparison.OrdinalIgnoreCase))
                 _back.Push(_file.RelativePath);
             _file = file;
+            _highlightAfterVersion = highlightAfterVersion;
+            _versionsLoadedKey = null;
             EnsureSubscribed();
             Render(reloadThumbnail: true);
+            if (highlightAfterVersion > 0 && _tabs.SelectedTab != _tabVersions)
+                _tabs.SelectedTab = _tabVersions; // SelectedIndexChanged yüklemeyi başlatır
         }
 
         private void GoBack()
@@ -302,6 +344,226 @@ namespace PdmBridge.Agent.UI
 
             if (reloadThumbnail)
                 _ = LoadThumbnailAsync(f);
+
+            _tabVersions.Text = f.Version > 0 ? $"Sürümler ({f.Version})" : "Sürümler";
+            if (_tabs.SelectedTab == _tabVersions)
+                _ = EnsureVersionsLoadedAsync();
+        }
+
+        // ───────────────────────── Sürümler ─────────────────────────
+
+        private DataGridView VersionsGrid()
+        {
+            var grid = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                MultiSelect = false,
+                RowHeadersVisible = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                BackgroundColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            var thumbCol = new DataGridViewImageColumn
+            {
+                Name = "Thumb",
+                HeaderText = "Önizleme",
+                ImageLayout = DataGridViewImageCellLayout.Zoom,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 96,
+                Resizable = DataGridViewTriState.False
+            };
+            thumbCol.DefaultCellStyle.NullValue = null;
+            thumbCol.DefaultCellStyle.Padding = new Padding(3);
+            grid.Columns.Add(thumbCol);
+            grid.Columns.Add("Ver", "Sürüm");
+            grid.Columns.Add("Note", "Sürüm notu");
+            grid.Columns.Add("User", "Kim");
+            grid.Columns.Add("Time", "Tarih");
+            grid.Columns.Add("Approval", "Onay");
+            grid.Columns["Ver"]!.FillWeight = 70;
+            grid.Columns["Ver"]!.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.Columns["Time"]!.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.Columns["Note"]!.FillWeight = 260;
+            grid.Columns["Note"]!.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.Columns["User"]!.FillWeight = 90;
+            grid.Columns["Time"]!.FillWeight = 85;
+            grid.Columns["Approval"]!.FillWeight = 120;
+            grid.Columns["Approval"]!.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+
+            grid.CellDoubleClick += async (_, e) => { if (e.RowIndex >= 0) await OpenSelectedVersionAsync(); };
+            grid.SelectionChanged += (_, __) =>
+                _btnOpenVersion.Enabled = grid.SelectedRows.Count == 1 && grid.SelectedRows[0].Tag is VersionRow v && v.HasArchive;
+            grid.KeyDown += async (_, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.Handled = true;
+                    await OpenSelectedVersionAsync();
+                }
+            };
+            return grid;
+        }
+
+        private void ClearVersionsGrid()
+        {
+            foreach (DataGridViewRow r in _versionsGrid.Rows)
+            {
+                if (r.Cells["Thumb"].Value is Image img)
+                {
+                    r.Cells["Thumb"].Value = null;
+                    img.Dispose();
+                }
+            }
+            _versionsGrid.Rows.Clear();
+        }
+
+        /// <summary>Sürüm listesini (gerekirse) Drive'daki geçmişten yükler, sonra önizlemeleri sırayla getirir.</summary>
+        private async Task EnsureVersionsLoadedAsync()
+        {
+            var f = _file;
+            if (f == null)
+                return;
+            var key = $"{f.FileId}|{f.Version}";
+            if (key == _versionsLoadedKey)
+                return;
+            _versionsLoadedKey = key;
+            int request = ++_versionsRequest;
+
+            ClearVersionsGrid();
+            _btnOpenVersion.Enabled = false;
+            if (string.IsNullOrEmpty(f.FileId))
+            {
+                _versionsStatus.Text = "Bu dosya henüz check-in edilmemiş; sürüm yok.";
+                return;
+            }
+
+            _versionsStatus.Text = "⏳ Sürüm geçmişi yükleniyor…";
+            List<VersionRow> rows;
+            try
+            {
+                rows = await FileVersions.LoadAsync(_runtime, f, System.Threading.CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                if (request != _versionsRequest || IsDisposed)
+                    return;
+                PdmLog.Warn($"Sürüm geçmişi yüklenemedi: {f.RelativePath}", ex);
+                _versionsStatus.Text = "Sürüm geçmişi yüklenemedi: " + ex.Message;
+                _versionsLoadedKey = null; // sonra tekrar denensin
+                return;
+            }
+            if (request != _versionsRequest || IsDisposed)
+                return;
+
+            foreach (var v in rows)
+            {
+                bool affectsParent = _highlightAfterVersion > 0 && v.Version > _highlightAfterVersion;
+                int idx = _versionsGrid.Rows.Add(
+                    null,
+                    $"v{v.Version} · Rev {v.Revision}" + (v.IsCurrent ? "\n(güncel)" : string.Empty),
+                    string.IsNullOrWhiteSpace(v.Note) ? "—" : v.Note,
+                    v.User,
+                    v.LocalTime.ToString("dd.MM.yyyy\nHH:mm", CultureInfo.CurrentCulture),
+                    v.ApprovalText ?? string.Empty);
+                var row = _versionsGrid.Rows[idx];
+                row.Tag = v;
+                row.Height = LogicalToDeviceUnits(78);
+                if (affectsParent)
+                {
+                    row.DefaultCellStyle.BackColor = VaultExplorerForm.OutdatedBack;
+                    row.DefaultCellStyle.SelectionBackColor = VaultExplorerForm.OutdatedSelectedBack;
+                    row.DefaultCellStyle.SelectionForeColor = Color.Black;
+                }
+                else if (v.ApprovalText != null)
+                {
+                    row.DefaultCellStyle.BackColor = Color.FromArgb(228, 240, 255);
+                }
+                if (!v.HasArchive)
+                    row.Cells["Ver"].ToolTipText = "Bu sürümün Drive'da kopyası yok; açılamaz.";
+            }
+            _versionsGrid.ClearSelection();
+
+            _versionsStatus.Text = rows.Count == 0
+                ? "Kayıtlı sürüm yok."
+                : _highlightAfterVersion > 0
+                    ? $"{rows.Count} sürüm. Turuncu: montajın kullandığı v{_highlightAfterVersion}'ten sonraki değişiklikler."
+                    : $"{rows.Count} sürüm. Çift tıkla: o sürümü SOLIDWORKS'te aç (salt-okunur).";
+
+            // Önizlemeler: en yeniden eskiye, sırayla (her biri sürüm kopyasının indirilmesini gerektirebilir; sonra önbellekten gelir).
+            int px = LogicalToDeviceUnits(90);
+            foreach (DataGridViewRow r in _versionsGrid.Rows)
+            {
+                if (request != _versionsRequest || IsDisposed)
+                    return;
+                if (!(r.Tag is VersionRow v))
+                    continue;
+                Bitmap? thumb = null;
+                try
+                {
+                    thumb = await FileVersions.GetThumbnailAsync(_runtime, f, v, px, System.Threading.CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Debug($"Sürüm önizlemesi alınamadı ({f.RelativePath} v{v.Version}): {ex.Message}");
+                }
+                if (request != _versionsRequest || IsDisposed || r.DataGridView == null)
+                {
+                    thumb?.Dispose();
+                    return;
+                }
+                r.Cells["Thumb"].Value = thumb;
+            }
+        }
+
+        /// <summary>Seçili sürümü indirip SOLIDWORKS'te açar (montajlar o tarihteki alt parçalarıyla).</summary>
+        private async Task OpenSelectedVersionAsync()
+        {
+            var f = _file;
+            if (f == null || _versionsGrid.SelectedRows.Count != 1 || !(_versionsGrid.SelectedRows[0].Tag is VersionRow v))
+                return;
+            if (!v.HasArchive)
+            {
+                MessageBox.Show(this, $"v{v.Version} sürümünün Drive'da kopyası yok; açılamaz.", "PDM Bridge",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (FileUsageQuery.HasChildren(f.RelativePath))
+            {
+                var ok = MessageBox.Show(this,
+                    $"{Path.GetFileName(f.RelativePath)} v{v.Version}, o tarihteki alt parçalarıyla birlikte ayrı bir klasöre indirilip açılacak (salt-okunur).\n\n" +
+                    "SOLIDWORKS aynı adlı dosyalardan yalnızca birini açabilir: bu montajın ya da parçalarının güncel hali " +
+                    "SOLIDWORKS'te açıksa önce kapatın, yoksa güncel hali gösterilir.\n\nDevam edilsin mi?",
+                    "PDM Bridge — Geçmiş Sürümü Aç", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+                if (ok != DialogResult.OK)
+                    return;
+            }
+
+            _btnOpenVersion.Enabled = false;
+            _versionsStatus.Text = $"⏳ v{v.Version} indiriliyor…";
+            try
+            {
+                var path = await FileVersions.PrepareOpenAsync(_runtime, f, v, System.Threading.CancellationToken.None);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                PdmLog.Info($"Geçmiş sürüm açıldı: {f.RelativePath} v{v.Version} ({path})");
+                _versionsStatus.Text = $"✔ v{v.Version} açılıyor (salt-okunur): {path}";
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Geçmiş sürüm açılamadı: {f.RelativePath} v{v.Version}", ex);
+                _versionsStatus.Text = string.Empty;
+                MessageBox.Show(this, $"v{v.Version} açılamadı:\n\n{ex.Message}", "PDM Bridge",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                _btnOpenVersion.Enabled = _versionsGrid.SelectedRows.Count == 1;
+            }
         }
 
         /// <summary>
@@ -365,7 +627,8 @@ namespace PdmBridge.Agent.UI
                     "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            ShowFile(r.File);
+            // Montajda turuncu (montajdan sonra değişmiş) satırdan gidiliyorsa, değişikliklerin notları görünsün.
+            ShowFile(r.File, highlightAfterVersion: grid == _childrenGrid && r.ChangedSinceParentCheckIn ? r.RecordedVersion : 0);
         }
 
         private async Task LoadThumbnailAsync(VaultFile f)

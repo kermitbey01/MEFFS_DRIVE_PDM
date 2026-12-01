@@ -43,6 +43,40 @@ namespace PdmBridge.Core.Vault
         public static string DefaultStateDbPath =>
             Path.Combine(DefaultAppDataFolder, "state.db");
 
+        /// <summary>
+        /// Uygulamanın kendi OAuth istemci dosyası kopyası. Kullanıcının seçtiği dosya (genelde İndirilenler'de) buraya
+        /// kopyalanır; İndirilenler temizlenince bağlantı kopmasın.
+        /// </summary>
+        public static string ManagedClientSecretsPath =>
+            Path.Combine(DefaultAppDataFolder, "auth", "oauth-client.json");
+
+        /// <summary>
+        /// Seçilen OAuth istemci dosyasını uygulama klasörüne kopyalar ve ayarı o kopyaya yönlendirir.
+        /// Zaten kopya kullanılıyorsa ya da kaynak yoksa bir şey yapmaz. Kopyalandıysa true.
+        /// </summary>
+        public bool AdoptClientSecretsFile()
+        {
+            var source = ClientSecretsFilePath;
+            if (string.IsNullOrWhiteSpace(source) || !File.Exists(source))
+                return false;
+
+            var target = ManagedClientSecretsPath;
+            if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(source, target, overwrite: true);
+            ClientSecretsFilePath = target;
+            return true;
+        }
+
+        /// <summary>Ayarda bir istemci dosyası yolu kayıtlı ama dosya diskte yok (silinmiş/taşınmış).</summary>
+        public bool IsClientSecretsFileMissing =>
+            AuthMode == AuthMode.OAuthUser &&
+            string.IsNullOrWhiteSpace(OAuthClientId) &&
+            !string.IsNullOrWhiteSpace(ClientSecretsFilePath) &&
+            !File.Exists(ClientSecretsFilePath);
+
         public bool HasOAuthCredentials =>
             (!string.IsNullOrWhiteSpace(OAuthClientId) && !string.IsNullOrWhiteSpace(OAuthClientSecret)) ||
             (!string.IsNullOrWhiteSpace(ClientSecretsFilePath) && File.Exists(ClientSecretsFilePath));

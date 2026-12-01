@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Threading;
 using System.Windows.Forms;
 using PdmBridge.Agent.Shell;
+using PdmBridge.Core.Auth;
 using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Vault;
 
@@ -105,8 +106,43 @@ namespace PdmBridge.Agent.UI
 
         private async System.Threading.Tasks.Task InitializeAsync(bool openExplorerOnStart)
         {
-            if (!_runtime.ClientSettings.IsConfigured)
+            var cs = _runtime.ClientSettings;
+
+            // Eski kurulumlar: istemci dosyası hâlâ İndirilenler'deyse şimdi uygulama klasörüne al.
+            if (cs.AuthMode == AuthMode.OAuthUser)
             {
+                try
+                {
+                    if (cs.AdoptClientSecretsFile())
+                    {
+                        cs.Save();
+                        PdmLog.Info($"OAuth istemci dosyası uygulama klasörüne kopyalandı: {ClientSettings.ManagedClientSecretsPath}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Warn("OAuth istemci dosyası uygulama klasörüne kopyalanamadı.", ex);
+                }
+            }
+
+            if (!cs.IsConfigured)
+            {
+                if (cs.IsClientSecretsFileMissing)
+                {
+                    // Sessizce ayar penceresi açmak yerine neyin eksik olduğunu söyle.
+                    PdmLog.Warn($"OAuth istemci dosyası bulunamadı, Drive'a bağlanılamıyor: {cs.ClientSecretsFilePath}");
+                    MessageBox.Show(
+                        "Google Drive'a bağlanmak için gereken OAuth istemci dosyası bulunamadı:\n\n" +
+                        cs.ClientSecretsFilePath + "\n\n" +
+                        "Dosya silinmiş ya da taşınmış olabilir (ör. İndirilenler temizlendi). Google Cloud Console → " +
+                        "API'ler ve Hizmetler → Kimlik Bilgileri'nden OAuth istemcisinin JSON dosyasını yeniden indirin ve açılacak " +
+                        "pencerede \"1. Bağlantı ve Yerel Kasa\" sekmesinden seçip \"Google ile Giriş Yap ve Kasaya Bağlan\"a basın.\n\n" +
+                        "Seçtiğiniz dosya uygulama klasörüne kopyalanacak; bir daha silinirse bağlantı kopmaz.",
+                        "PDM Bridge — Bağlantı Dosyası Eksik",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+
                 using var setup = new SetupAndAdminForm(_runtime);
                 setup.ShowDialog();
             }

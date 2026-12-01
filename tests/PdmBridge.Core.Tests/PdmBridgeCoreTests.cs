@@ -218,6 +218,57 @@ namespace PdmBridge.Core.Tests
         }
 
         [Fact]
+        public async Task CheckIn_UnchangedFile_ReleasesLock_WithoutNewVersion()
+        {
+            var store = new FakeRemoteStore();
+            var cfg = VaultConfig.CreateDefault("FS2026");
+            var tempDir = Path.Combine(Path.GetTempPath(), "PdmBridgeNoChange_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                using var db = new LocalStateDb(Path.Combine(tempDir, "state.db"));
+                var me = new UserIdentity { Email = "designer@gmail.com", DisplayName = "Tasarımcı" };
+                var archive = new VersionArchive(store, new VaultPathResolver(cfg));
+                var lockSvc = new LockService(store, db, tempDir, me, TimeSpan.Zero);
+                var checkInSvc = new CheckInService(store, db, archive, tempDir, me, cfg);
+
+                var rel = "FS2026/Chassis/Parts/pim.sldprt";
+                var full = Path.Combine(tempDir, rel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                File.WriteAllText(full, "pim-v1");
+                Assert.True((await checkInSvc.CheckInAsync(rel, "ilk", null, CancellationToken.None)).IsSuccess);
+                var fileId = db.GetByRelativePath(rel)!.FileId;
+
+                // Check-out et, hiç dokunmadan check-in yap → sürüm v1'de kalır, kilit kalkar, dosya salt-okunur.
+                Assert.True((await lockSvc.TryAcquireAsync(db.GetByRelativePath(rel)!, CancellationToken.None)).IsSuccess);
+                var unchanged = await checkInSvc.CheckInAsync(rel, "dokunmadım", null, CancellationToken.None);
+                Assert.Equal(CheckInOutcome.NoChanges, unchanged.Outcome);
+                Assert.True(unchanged.IsSuccess);
+                Assert.Equal(1, (await store.GetFileItemAsync(fileId, CancellationToken.None))!.Version);
+                Assert.Empty(await store.ListLocksAsync(fileId, CancellationToken.None));
+                Assert.False(db.GetByRelativePath(rel)!.IsLocked);
+                Assert.True(new FileInfo(full).IsReadOnly);
+
+                // Check-out et, değiştir, check-in → normal şekilde v2.
+                Assert.True((await lockSvc.TryAcquireAsync(db.GetByRelativePath(rel)!, CancellationToken.None)).IsSuccess);
+                File.WriteAllText(full, "pim-v2");
+                var changed = await checkInSvc.CheckInAsync(rel, "değiştirdim", null, CancellationToken.None);
+                Assert.Equal(CheckInOutcome.Success, changed.Outcome);
+                Assert.Equal(2, changed.UpdatedFile!.Version);
+            }
+            finally
+            {
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(tempDir, "*", SearchOption.AllDirectories))
+                        File.SetAttributes(f, FileAttributes.Normal);
+                    Directory.Delete(tempDir, true);
+                }
+                catch (IOException) { }
+            }
+        }
+
+        [Fact]
         public async Task CheckIn_VersionArchive_AndWorkflowSelfApprovalAndReferenceChecks_WorkEndToEnd()
         {
             var store = new FakeRemoteStore();

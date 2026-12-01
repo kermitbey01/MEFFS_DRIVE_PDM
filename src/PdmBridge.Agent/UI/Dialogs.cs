@@ -1332,7 +1332,22 @@ namespace PdmBridge.Agent.UI
             if (cs.AuthMode == AuthMode.ServiceAccount)
                 cs.ServiceAccountJsonPath = _txtCredentialsPath.Text.Trim();
             else
+            {
                 cs.ClientSecretsFilePath = _txtCredentialsPath.Text.Trim();
+                try
+                {
+                    // İndirilenler'deki dosya silinince bağlantı kopmasın: uygulamanın kendi klasörüne kopyala.
+                    if (cs.AdoptClientSecretsFile())
+                    {
+                        PdmLog.Info($"OAuth istemci dosyası uygulama klasörüne kopyalandı: {ClientSettings.ManagedClientSecretsPath}");
+                        _txtCredentialsPath.Text = cs.ClientSecretsFilePath;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Warn("OAuth istemci dosyası uygulama klasörüne kopyalanamadı; seçilen yol kullanılacak.", ex);
+                }
+            }
 
             cs.ConfiguredUserDisplayName = _txtDisplayName.Text.Trim();
             cs.StartWithWindows = _chkStartWithWindows.Checked;
