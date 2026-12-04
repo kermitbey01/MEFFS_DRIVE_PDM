@@ -290,6 +290,103 @@ namespace PdmBridge.SwAddin.Interop
             }
         }
 
+        /// <summary>Açık belgeler (montaj içinde yüklü parçalar dahil) ve "kaydedilmemiş değişiklik var" bayrakları.</summary>
+        public static List<(string Path, bool Dirty)> GetOpenDocumentsDirtyState(object? swAppObj)
+        {
+            var result = new List<(string, bool)>();
+            var swApp = App(swAppObj);
+            if (swApp == null)
+                return result;
+            WarnIfOffUiThread(nameof(GetOpenDocumentsDirtyState));
+            try
+            {
+                if (!(swApp.GetDocuments() is Array docs))
+                    return result;
+                foreach (var o in docs)
+                {
+                    if (!(o is IModelDoc2 doc))
+                        continue;
+                    try
+                    {
+                        var path = doc.GetPathName();
+                        if (!string.IsNullOrWhiteSpace(path))
+                            result.Add((path, doc.GetSaveFlag()));
+                    }
+                    catch (COMException)
+                    {
+                        // Kapanmakta olan belge: atla.
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Açık belgelerin değişiklik durumu okunamadı.", ex);
+            }
+            return result;
+        }
+
+        // Kaydetme öncesi olayına bağlanan belgeler: yol → bağlantıyı kaldıran işlem. Temsilciler burada tutulur ki
+        // çöp toplayıcı onları silmesin.
+        private static readonly Dictionary<string, Action> SaveHooks = new Dictionary<string, Action>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Belgenin kaydetme öncesi olayına (FileSaveNotify) bağlanır; <paramref name="beforeSave"/> SOLIDWORKS kaydetmeden
+        /// hemen önce UI thread'inde çağrılır. 0 döndürmek kaydın devam etmesi demektir. Zaten bağlıysa bir şey yapmaz.
+        /// </summary>
+        public static bool HookBeforeSave(object? swAppObj, string docPath, Func<string, int> beforeSave)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(docPath) || SaveHooks.ContainsKey(docPath))
+                return false;
+            try
+            {
+                var doc = swApp.GetOpenDocumentByName(docPath);
+                switch (doc)
+                {
+                    case PartDoc part:
+                    {
+                        DPartDocEvents_FileSaveNotifyEventHandler h = name => beforeSave(name);
+                        part.FileSaveNotify += h;
+                        SaveHooks[docPath] = () => part.FileSaveNotify -= h;
+                        return true;
+                    }
+                    case AssemblyDoc asm:
+                    {
+                        DAssemblyDocEvents_FileSaveNotifyEventHandler h = name => beforeSave(name);
+                        asm.FileSaveNotify += h;
+                        SaveHooks[docPath] = () => asm.FileSaveNotify -= h;
+                        return true;
+                    }
+                    case DrawingDoc drw:
+                    {
+                        DDrawingDocEvents_FileSaveNotifyEventHandler h = name => beforeSave(name);
+                        drw.FileSaveNotify += h;
+                        SaveHooks[docPath] = () => drw.FileSaveNotify -= h;
+                        return true;
+                    }
+                    default:
+                        return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Kaydetme olayına bağlanılamadı: {docPath}", ex);
+                return false;
+            }
+        }
+
+        /// <summary>Artık açık olmayan belgelerin kaydetme bağlantılarını kaldırır.</summary>
+        public static void UnhookClosedDocuments(IEnumerable<string> openPaths)
+        {
+            var open = new HashSet<string>(openPaths, StringComparer.OrdinalIgnoreCase);
+            foreach (var path in SaveHooks.Keys.Where(p => !open.Contains(p)).ToList())
+            {
+                try { SaveHooks[path](); }
+                catch (Exception) { /* belge kapanmış: COM nesnesi geçersiz olabilir */ }
+                SaveHooks.Remove(path);
+            }
+        }
+
         public static void SetActiveDocumentReadOnly(object? swAppObj, bool readOnly)
         {
             WarnIfOffUiThread(nameof(SetActiveDocumentReadOnly));
@@ -308,7 +405,61 @@ namespace PdmBridge.SwAddin.Interop
         /// parça 2 kez varsa parça 6). Bastırılmış (suppressed) bileşenler sayılmaz. Montaj SOLIDWORKS'te açık
         /// (ya da üst montajla birlikte yüklü) değilse null döner; o durumda adet "bilinmiyor" kaydedilir.
         /// </summary>
-        public static Dictionary<string, int>? GetComponentQuantities(object? swAppObj, string asmPath)
+        public static Dictionary<string, int>? GetComponentQuantities(object? swAppObj, string asmPath) =>
+            GetComponentQuantitiesCore(swAppObj, asmPath);
+
+        /// <summary>
+        /// Parçanın SOLIDWORKS'ün hesapladığı malzeme, kütle (kg) ve sınır kutusu ölçüleri (mm), aktif konfigürasyonda.
+        /// Malzeme atanmamışsa kütle yazılmaz (SOLIDWORKS varsayılan yoğunlukla yanıltıcı bir değer verir). Parça açık
+        /// değilse (montajın içinde yüklü olması yeter) ya da parça değilse null.
+        /// </summary>
+        public static PdmBridge.Core.Models.PartPhysicalProperties? GetPartPhysicalProperties(object? swAppObj, string partPath)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || string.IsNullOrWhiteSpace(partPath) ||
+                !string.Equals(Path.GetExtension(partPath), ".sldprt", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            WarnIfOffUiThread(nameof(GetPartPhysicalProperties));
+            try
+            {
+                var doc = swApp.GetOpenDocumentByName(partPath) as IModelDoc2;
+                if (!(doc is IPartDoc part))
+                    return null;
+
+                var config = doc.ConfigurationManager?.ActiveConfiguration?.Name ?? string.Empty;
+                string material = part.GetMaterialPropertyName2(config, out _) ?? string.Empty;
+                var result = new PdmBridge.Core.Models.PartPhysicalProperties
+                {
+                    Material = material.Trim(),
+                    Configuration = config
+                };
+
+                // Sınır kutusu: [xmin, ymin, zmin, xmax, ymax, zmax], metre (parçanın koordinat eksenlerine göre).
+                if (part.GetPartBox(true) is double[] box && box.Length >= 6)
+                {
+                    result.SizeXmm = Math.Abs(box[3] - box[0]) * 1000.0;
+                    result.SizeYmm = Math.Abs(box[4] - box[1]) * 1000.0;
+                    result.SizeZmm = Math.Abs(box[5] - box[2]) * 1000.0;
+                }
+
+                if (result.HasMaterial && doc.Extension?.CreateMassProperty() is IMassProperty mp)
+                {
+                    mp.UseSystemUnits = true; // SI: kg
+                    var mass = mp.Mass;
+                    if (mass > 0)
+                        result.MassKg = mass;
+                }
+                return result;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Parçanın malzeme/kütle bilgisi okunamadı: {partPath}", ex);
+                return null;
+            }
+        }
+
+        private static Dictionary<string, int>? GetComponentQuantitiesCore(object? swAppObj, string asmPath)
         {
             var swApp = App(swAppObj);
             if (swApp == null || string.IsNullOrWhiteSpace(asmPath) ||

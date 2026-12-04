@@ -40,6 +40,21 @@
    - Yaptığınız değişiklikten vazgeçerseniz **Undo Check-out** yapın; onay verdikten sonra kilit kalkar ve Drive'daki temiz sürüm geri indirilir.
    - Dosyayı yerelde değiştirdiyseniz, ezilmeden önce aynı klasöre `<ad>.conflict-<kullanıcı>-<zaman>.<uzantı>` olarak yedeklenir. SOLIDWORKS'te **kaydedilmemiş** değişiklikler bu yedeğe dahil değildir.
 
+### Bildirimler
+Kasa Gezgini'nin sağ altında **sarı kutular** halinde bildirimler çıkar; siz ✕'e basana kadar kalırlar (uygulama kapanıp açılsa da). Kutuya tıklamak ilgili dosyaya götürür; birden fazla bildirim varsa üstte **Tümünü kapat** vardır. Uygulama kapalıyken olanlar da açılınca bildirilir.
+- **✎ Check-out:** başka biri bir dosyayı check-out etti (adıyla).
+- **✔ Onaylandı / ↩ Reddedildi:** kontrole gönderdiğiniz dosya onaylandı ya da geri döndü (reddedilene tıklayınca not açılır).
+- **✉ Onay bekliyor:** (onaylayıcılar ve yöneticiler) onaylayabileceğiniz yeni bir dosya kontrole geldi; tıklayınca Bekleyen Onaylar açılır.
+- **⚠ Check-out'unuz kaldırıldı:** sizdeki kilit başka biri (ör. yönetici) tarafından kaldırıldı.
+- **⚠ Değişiklik kenara alındı:** check-out edilmeden değiştirilen dosyanın sizin haliniz `.conflict` kopyası olarak saklandı.
+- **⚠ Ayar uyarısı:** kasa ayarlarıyla ilgili güvenlik uyarısı.
+Kendi yaptığınız işlemler için bildirim gelmez.
+
+### Check-out'u Unutursanız
+Check-out edilmemiş bir kasa dosyasını SOLIDWORKS'te değiştirmeye başladığınızda birkaç saniye içinde **"Check-out unutuldu"** sorusu çıkar. **Evet** derseniz dosya check-out edilir ve kaldığınız yerden devam edersiniz; değişiklikleriniz korunur. Soruyu atlarsanız görev panelinin üstünde kırmızı bir uyarı şeridi kalır (tıklayınca soru tekrar gelir) ve **Ctrl+S**'de aynı soru bir kez daha sorulur.
+- Dosya başkasında check-out'taysa, onaylıysa ya da Drive'da daha yeni sürümü varsa check-out yapılamaz: değişikliklerinizi kaybetmemek için belgeyi kapatmadan **Dosya → Farklı Kaydet** ile kasa dışına kaydedin, sonra ne yapılacağına karar verin.
+- Açılırken SOLIDWORKS'ün kendiliğinden "değişti" saydığı montajlar (yeniden oluşturma gerektiğinde) sorulmaz; bunlar kaydetme anında yakalanır.
+
 ### Kasa Dışındaki Bir Montajı Kasaya Almak (📥 Kasaya Al)
 Montajı ve parçalarını kasa dışında (masaüstü, indirilenler vb.) kaydettiyseniz bunları tek tek taşımayın: dosyaları Windows'ta taşırsanız montaj parçaları eski yerlerinde arar ve linkler kopar.
 1. Montajı SOLIDWORKS'te açın ve kaydedin.
@@ -53,6 +68,19 @@ Montajı ve parçalarını kasa dışında (masaüstü, indirilenler vb.) kaydet
 4. Kırmızı satırlar düzeltilmeden devam edilemez. En sık sebep **aynı isim**: SOLIDWORKS aynı isimli iki dosyayı aynı anda açamaz, bu yüzden kasada aynı adla ikinci bir dosya oluşturulmaz. Adı değiştirin ya da "Kasadakini kullan"ı seçin.
 5. **Kasaya Al ve Linkle**'ye basın. Dosyalar kasaya kopyalanır, kopyalar birbirine linklenir, eski montaj kapatılır ve kasadaki açılır. **Asıl dosyalarınız silinmez ve değiştirilmez.** Bir hata olursa kasaya kopyalanan dosyalar geri silinir.
 6. Sorulduğunda **Evet** derseniz yeni dosyalar Drive'a yüklenir (ilk check-in: önce parçalar, en son üst montaj).
+
+### Senk. Sütunu ve Önizleme
+Kasa Gezgini'ndeki **Senk.** sütunu, bilgisayarınızdaki dosyanın Drive'daki son sürümle aynı olup olmadığını gösterir (simgenin üzerine gelince açıklaması, sütun başlığının üzerine gelince tüm simgeler çıkar):
+- **✓ yeşil:** Drive ile güncel.
+- **✎ sarı:** değiştirdiniz ama check-in yapmadınız; değişiklik sadece sizin bilgisayarınızda.
+- **↓ mavi:** Drive'da daha yeni sürüm var, size inmedi ("Son Sürümü Al").
+- **☁ gri:** dosya bu bilgisayarda yok. **↑ mor:** kasaya henüz yüklenmedi. **! kırmızı:** çakışma (check-out edilmeden değiştirilmiş).
+- Yanındaki **🔒** yeşilse check-out sizde, kırmızıysa başkasında; **↻ turuncu** montajın güncellenmesi gerektiğini gösterir.
+
+Sağdaki önizlemeye **tek tıklarsanız** büyük açılır (açıkken listede gezdikçe seçili dosyayı gösterir, Esc kapatır); **çift tıklarsanız** dosya SOLIDWORKS'te açılır.
+
+### Malzeme, Ağırlık ve Ölçüler
+Parçanın Detaylar penceresinde SOLIDWORKS'te atanan **malzeme**, SOLIDWORKS'ün o malzemeye göre hesapladığı **ağırlık** ve **ölçüler** (parça eksenlerine göre sınır kutusu, mm) yazar. Değerler parça SOLIDWORKS'te açıkken **görev panelinden check-in** yapıldığında okunur ve o sürüme kaydedilir; dosya değişmemiş olsa da check-in değerleri günceller. Malzeme atanmamışsa ağırlık boş kalır ve "⚠ Malzeme atanmamış" uyarısı çıkar: SOLIDWORKS'te malzeme atayıp check-in yapın. Kasa Gezgini'nden yapılan check-in'lerde bu bilgi okunamaz.
 
 ### Bir Parça Nerede Kullanılıyor?
 Kasa Gezgini'nde bir dosya seçince sağdaki önizleme panelinin altında:
@@ -68,6 +96,13 @@ Daha ayrıntılı görünüm için dosyaya sağ tıklayıp **ℹ️ Detaylar**'�
 
 Listedeki bir dosyaya çift tıklarsanız tabloda o dosyaya gidilir. Bilgi, montajın **SOLIDWORKS'ten yapılan son check-in'inden** gelir: montaja parça ekleyip check-in yapmadıysanız yeni parça listede henüz görünmez. Bir parçayı değiştirmeden önce "Kullanıldığı montajlar"a bakın; o parça listedeki tüm montajları etkiler.
 
+### Sürümler, Eski Sürüme Dönme ve Dallar
+Detaylar penceresinin **Sürümler** sekmesinde dosyanın her check-in'i önizlemesi, sürüm notu, kim/ne zaman ve onay bilgisiyle listelenir. Solda Git benzeri bir grafik vardır: **mavi çizgi** bugünkü sürümün geçmişi (ana hat), **renkli soluk çizgiler** terk edilmiş dallardır; güncel sürüm halkalı, onaylı sürümler elmas işaretlidir.
+- **Bir sürümü açmak:** çift tıklayın. Sürüm salt-okunur açılır (parçalar `pim_v3.SLDPRT` gibi sürüm numaralı adla; montajlar o tarihteki parçalarıyla birlikte ayrı bir klasörde).
+- **↩ Bu sürümden devam et:** Eski bir sürüm daha iyiyse onu seçin. Dosya o sürümün içeriğine döner ve yeni bir sürüm olarak yüklenir (ör. v8, "v3'ten devam edildi"). Aradaki sürümler silinmez, grafikte yan dal olarak kalır; isterseniz dala bir ad verin (ör. "hafif gövde"). Dosyanın adı ve yeri değişmez, montaj linkleri bozulmaz; işlemden sonra dosya sizde check-out kalır. Yalnızca **Çalışmada** durumundaki dosyada yapılabilir (onaylıysa önce "Yeni Revizyon Başlat"). Beğenmediğiniz bir daldan vazgeçmek için istediğiniz sürümden yine "devam et" yapın; o dal da grafikte soluk yan dal olarak kalır.
+  - **Montajda** pencerede "İçindeki parçalar güncel sürümlerinde devam etsin" kutusu vardır. İşaretliyken (varsayılan) yalnızca montaj dosyası (yerleşim, mate'ler) geri alınır. İşareti kaldırırsanız içindeki parçalar ve alt montajlar da montajın o sürümünde kullandığı sürümlerine döner; her biri yeni sürüm olarak yüklenir ve sizde check-out kalır. Pencere hangi parçanın hangi sürüme döneceğini, başka montajlarda da kullanılan parçaları (onlar da etkilenir) ve geri alınamayanları (onaylı ya da başkasında check-out) önceden gösterir. Geri alınamayan bir parça varsa hiçbir şey değiştirilmez. Bu şekilde geri alınan parçanın Sürümler listesinde nedeni yazar, ör. "↩ v3 içeriğiyle yeni dal: Assem1.SLDASM v5 (12.11.2026) sürümünden açılan montaj dalı yüzünden".
+- **⑂ Bu sürümden yeni dosya oluştur:** İki tasarım aynı anda yaşayacaksa (ör. A ve B alternatifleri farklı montajlarda) seçilen sürüm yeni adla (ör. `pim_B.SLDPRT`) ayrı bir dosya olarak kasaya eklenir. Kaynak dosyaya dokunulmaz, iki dosyanın sürüm listesinde de bağlantı görünür. Ad kasada benzersiz olmalıdır.
+
 ### Drive'dan Silinen Dosyalar (`.pdmtrash`)
 - Bir dosya Drive kasasından silinirse yerel kopyası kalıcı olarak silinmez; kasa klasörünüzdeki gizli `.pdmtrash\<tarih-saat>\` klasörüne taşınır. Yanlışlıkla silinen bir dosyayı oradan geri alabilirsiniz.
 - Drive'da bulunamayan dosyayı **yerelde değiştirdiyseniz** veya **check-out sizdeyse** uygulama dosyaya hiç dokunmaz ve durumunu **Çakışma** olarak gösterir.
@@ -79,7 +114,9 @@ Listedeki bir dosyaya çift tıklarsanız tabloda o dosyaya gidilir. Bilgi, mont
 
 ## 4. Durum ve Revizyon Akışı (`00 → 01 → 02`)
 - **Çalışmada (`Rev 00`):** Yeni veya revize edilen dosyaların başlangıç durumudur. Sadece bu durumda Check-out yapılabilir.
-- **Kontrole Gönder (`Kontrolde`):** Tasarımcı check-in yaptıktan sonra dosyayı kontrole gönderir.
+- **Kontrole Gönder (`Kontrolde`):** Tasarımcı check-in yaptıktan sonra dosyayı kontrole gönderir. Montaj gönderirken pencerede **"Alt parçaları ve alt montajları da kontrole gönder"** kutusu çıkar (varsayılan işaretli): Çalışmada olan alt dosyalar montajla birlikte gönderilir; zaten onaylı olanlar tekrar onaya gelmez, revizyonları değişmez; check-out durumdaki ya da iptal edilmiş olanlar nedeniyle listelenir. Onaylayıcı önce parçaları, sonra montajı onaylar.
+- **Kontrolden geri dönen dosyalar:** Gönderdiğiniz bir dosya reddedilirse Kasa Gezgini'nde o satırın Durum hücresinde **"⚠ Reddedildi (Çalışmada)"** yazar; üzerine gelince onaylayıcının notu görünür, durum çubuğunda da sayısı yazar. Tüm notlar **Detaylar → Notlar** sekmesindedir (notu yazanın adı gösterilmez). Dosyayı düzeltip tekrar kontrole gönderince uyarı kalkar.
+- **Otomatik red:** Bir parça reddedilir, yeni revizyona açılır ya da iptal edilirse, onu kullanan ve kontrolde bekleyen montajlar otomatik reddedilir; notunda hangi parça yüzünden olduğu yazar (ör. "pim.SLDPRT parçasının reddinden dolayı otomatik reddedilmiştir. Parça tamamlandıktan sonra tekrar onaya gönderin.").
 - **Onayla (`Onaylandı` — `Rev 01`, `02`...):**
   - Alt takımın **Kontrolcüsü** (veya **Yönetici**) dosyayı inceler ve onaylar.
   - Onaylandığında revizyon numarası otomatik artar (`00 → 01`, `01 → 02`) ve SOLIDWORKS çizim antet özellikleri (`Revizyon`, `Durum`, `Onaylayan`, `OnayTarihi`) güncellenir.

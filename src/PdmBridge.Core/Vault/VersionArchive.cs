@@ -104,7 +104,8 @@ namespace PdmBridge.Core.Vault
             await DownloadVersionToFileAsync(targetEntry, asmOutPath, ct).ConfigureAwait(false);
             exportedFiles.Add(asmOutPath);
 
-            var manifest = await _remote.GetReferenceManifestAsync(assemblyFileId, targetVersion, ct).ConfigureAwait(false);
+            // Sürümün kendi listesi yoksa bugünkü liste değil, o tarihteki parça sürümleri kullanılır.
+            var manifest = (await HistoricalReferences.AtVersionAsync(_remote, assemblyFileId, targetVersion, ct).ConfigureAwait(false))?.Manifest;
             if (manifest != null)
             {
                 foreach (var dep in manifest.Dependencies)

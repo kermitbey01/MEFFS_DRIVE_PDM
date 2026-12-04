@@ -8,6 +8,7 @@ using System.Windows.Forms;
 using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Vault;
+using PdmBridge.Core.Workflow;
 using PdmBridge.Ipc;
 using PdmBridge.Shared.UI;
 
@@ -46,6 +47,8 @@ namespace PdmBridge.Agent.UI
         private VaultFile? _previewFile;
         // Büyük (önizleme kutusu) ve küçük (satır) önizlemeler; anahtar = tam yol + son değişiklik zamanı.
         private readonly Dictionary<string, Bitmap?> _thumbCache = new Dictionary<string, Bitmap?>(StringComparer.OrdinalIgnoreCase);
+        private readonly SyncIndicatorCache _syncCache = new SyncIndicatorCache();
+        private bool _syncTreeLoading;
         private readonly Dictionary<string, Bitmap?> _rowThumbCache = new Dictionary<string, Bitmap?>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _thumbLoading = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim _thumbGate = new SemaphoreSlim(2); // Aynı anda en fazla 2 önizleme çıkarılsın
@@ -82,7 +85,9 @@ namespace PdmBridge.Agent.UI
             {
                 Dock = DockStyle.Top,
                 GripStyle = ToolStripGripStyle.Hidden,
-                CanOverflow = true,
+                // Dar pencerede düğmeler » menüsüne saklanmasın, alt satıra geçsin.
+                LayoutStyle = ToolStripLayoutStyle.Flow,
+                CanOverflow = false,
                 RenderMode = ToolStripRenderMode.System,
                 Padding = new Padding(8, 6, 8, 6),
                 BackColor = Color.FromArgb(242, 245, 250),
@@ -109,6 +114,19 @@ namespace PdmBridge.Agent.UI
             MakeBtn("⬇️ Son Sürümü Al", async (_, __) => await ExecuteSelectedCommandAsync(IpcCommandType.GetLatest));
             MakeBtn("🚦 Durum / Onay...", async (_, __) => await ShowTransitionForSelectedAsync());
 
+            // Bekleyen Onaylar: yalnızca yönetici ve alt takım onaylayıcılarına görünür (bkz. UpdateApprovalsButton).
+            _btnApprovals = new ToolStripButton("✅ Bekleyen Onaylar")
+            {
+                DisplayStyle = ToolStripItemDisplayStyle.Text,
+                AutoSize = true,
+                Margin = new Padding(2, 0, 2, 0),
+                Padding = new Padding(6, 4, 6, 4),
+                Visible = false,
+                ToolTipText = "Onayınızı bekleyen (Kontrolde) dosyalar"
+            };
+            _btnApprovals.Click += (_, __) => ShowPendingApprovals();
+            toolbar.Items.Add(_btnApprovals);
+
             // Hata düzeltme modu (sadece Yönetici): açılırken Drive'a yedek alınır, açıkken Rev/Sürüm elle düzeltilebilir.
             _btnFixMode = new ToolStripButton("🛠 Hata Düzeltme")
             {
@@ -123,8 +141,7 @@ namespace PdmBridge.Agent.UI
 
             MakeBtn("📜 Sürüm Geçmişi", (_, __) => ToggleHistoryForSelected());
             MakeBtn("📊 Depolama (500 GB)", (_, __) => new StorageForm(_runtime).ShowDialog(this));
-            MakeBtn("📄 Loglar", (_, __) => LogFolderOpener.Open(this));
-            MakeBtn("⚙️ Ayarlar & Klasör Yapısı", (_, __) =>
+            MakeBtn("📄 Loglar", (_, __) => LogFolderOpener.Open(this));            MakeBtn("⚙️ Ayarlar & Klasör Yapısı", (_, __) =>
             {
                 using var dlg = new SetupAndAdminForm(_runtime);
                 dlg.ShowDialog(this);
@@ -203,6 +220,31 @@ namespace PdmBridge.Agent.UI
             _grid.Columns.Add(thumbCol);
             thumbCol.DisplayIndex = 1;
 
+            // Senk. sütunu: Drive ile güncel mi, değiştirilmiş mi, kilitli mi (simgeler; açıklaması üzerine gelince).
+            var syncCol = new DataGridViewTextBoxColumn
+            {
+                Name = "Sync",
+                HeaderText = "⇅",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = SyncIndicatorPainter.ColumnWidth(LogicalToDeviceUnits(18), 1),
+                Resizable = DataGridViewTriState.False,
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            };
+            syncCol.HeaderCell.ToolTipText = SyncIndicator.Legend;
+            syncCol.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            syncCol.HeaderCell.Style.Padding = new Padding(0);
+            _grid.Columns.Add(syncCol);
+            syncCol.DisplayIndex = 2;
+            _grid.CellPainting += (_, e) =>
+            {
+                if (e.RowIndex < 0 || e.ColumnIndex < 0 || _grid.Columns[e.ColumnIndex].Name != "Sync" || e.Graphics == null)
+                    return;
+                e.PaintBackground(e.CellBounds, (e.State & DataGridViewElementStates.Selected) != 0);
+                if (_grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Tag is SyncIndicator ind)
+                    SyncIndicatorPainter.Paint(e.Graphics, e.CellBounds, ind, LogicalToDeviceUnits(18));
+                e.Handled = true;
+            };
+
             // Dosya yolu en geniş sütun olsun, kısa sütunlar (Rev, Sürüm) dar kalsın.
             _grid.Columns["RelPath"]!.FillWeight = 300;
             _grid.Columns["Rev"]!.FillWeight = 40;
@@ -223,7 +265,7 @@ namespace PdmBridge.Agent.UI
                 if (_fixModeOn && (colName == "Rev" || colName == "Ver") && _grid.Rows[e.RowIndex].Tag is VaultFile f)
                     await ShowManualFixAsync(f);
             };
-            _grid.CellDoubleClick += (_, e) =>
+            _grid.CellDoubleClick += async (_, e) =>
             {
                 // Ok sütunu tek tıkla geçmişi açar; geçmiş satırları dosya değildir.
                 if (e.RowIndex < 0 || e.ColumnIndex == 0 || !(_grid.Rows[e.RowIndex].Tag is VaultFile f))
@@ -231,6 +273,13 @@ namespace PdmBridge.Agent.UI
 
                 // Hata düzeltme modunda Rev/Sürüm hücresi tek tıkla düzeltme penceresini zaten açıyor.
                 var colName = e.ColumnIndex >= 0 ? _grid.Columns[e.ColumnIndex].Name : string.Empty;
+
+                // "⚠ Reddedildi" yazısına çift tık: red notu ve "gördüm" penceresi.
+                if (colName == "State" && IsRejectedForMe(f))
+                {
+                    await ShowRejectionAckAsync(f);
+                    return;
+                }
                 if (_fixModeOn && (colName == "Rev" || colName == "Ver"))
                     return;
 
@@ -275,6 +324,16 @@ namespace PdmBridge.Agent.UI
                 (_, __) => ShowDetailsForSelected());
             detailsItem.Font = new Font(detailsItem.Font, FontStyle.Bold);
             gridMenu.Items.Add(detailsItem);
+            var rejectAckItem = new ToolStripMenuItem("⚠ Red notunu gör / uyarıyı kaldır…", null, async (_, __) =>
+            {
+                var f = GetSelectedFiles().FirstOrDefault();
+                if (f != null)
+                    await ShowRejectionAckAsync(f);
+            })
+            {
+                ForeColor = Color.FromArgb(170, 40, 20)
+            };
+            gridMenu.Items.Add(rejectAckItem);
             gridMenu.Items.Add(new ToolStripSeparator());
             gridMenu.Items.Add("📜 Geçmiş penceresini aç (sürüm indir / montaj dışa aktar)...", null, (_, __) => ShowHistoryWindowForSelected());
             var fixMenuItem = new ToolStripMenuItem("🛠 Revizyon / sürümü düzelt...", null, async (_, __) =>
@@ -297,6 +356,7 @@ namespace PdmBridge.Agent.UI
                     return;
                 }
                 fixMenuItem.Visible = _fixModeOn;
+                rejectAckItem.Visible = selectedFiles.Count == 1 && IsRejectedForMe(selectedFiles[0]);
                 // Yalnızca hata düzeltme modunda ve seçimde turuncu (güncellenmeli) bir montaj varsa.
                 ackOutdatedItem.Visible = _fixModeOn && selectedFiles.Any(IsOutdated);
             };
@@ -323,6 +383,20 @@ namespace PdmBridge.Agent.UI
             Controls.Add(split);
             Controls.Add(toolbar);
             Controls.Add(_statusLabel);
+
+            // Sağ altta sarı bildirimler: kullanıcı ✕'e basana kadar kalır.
+            _notificationStack = new NotificationStack(_runtime.Notifications, OpenNotification, LogicalToDeviceUnits);
+            Controls.Add(_notificationStack);
+            _notificationStack.Relayout += (_, __) => PlaceNotifications();
+            Resize += (_, __) => PlaceNotifications();
+            EventHandler onNotificationsChanged = (_, __) =>
+            {
+                if (IsHandleCreated && !IsDisposed)
+                    BeginInvoke(new Action(_notificationStack.Rebuild));
+            };
+            _runtime.Notifications.Changed += onNotificationsChanged;
+            FormClosed += (_, __) => _runtime.Notifications.Changed -= onNotificationsChanged;
+            Shown += (_, __) => _notificationStack.Rebuild();
 
             _runtime.SyncCompleted += (_, __) =>
             {
@@ -380,6 +454,7 @@ namespace PdmBridge.Agent.UI
         public void RefreshGrid()
         {
             EnsureIndexSubscribed();
+            _ = LoadSyncTreeAsync();
             var all = _runtime.Db.GetAllFiles();
             var resolver = new VaultPathResolver(_runtime.VaultConfig);
             var selectedSubteam = _subteamList.SelectedItem?.ToString();
@@ -465,6 +540,8 @@ namespace PdmBridge.Agent.UI
                     row.DefaultCellStyle.BackColor = Color.FromArgb(255, 235, 235);
                 else if (f.State == WorkflowState.Onaylandi)
                     row.DefaultCellStyle.BackColor = Color.FromArgb(228, 240, 255);
+                UpdateSyncCell(row, f);
+                MarkRejectedForMe(row, f);
 
                 if (isOpen)
                 {
@@ -486,6 +563,8 @@ namespace PdmBridge.Agent.UI
             }
             catch (InvalidOperationException) { }
 
+            FitSyncColumn();
+            UpdateApprovalsButton(all);
             _refreshingGrid = false;
             UpdatePreview();
             UpdateStatusLabel();
@@ -756,7 +835,39 @@ namespace PdmBridge.Agent.UI
             if (selected.Count == 0)
                 return;
 
-            using var dlg = new TransitionDialog();
+            // Yalnızca seçili dosyaların hepsinde, sizin yetkinizle yapılabilecek işlemler gösterilir.
+            var me = _runtime.CurrentUser.Email;
+            var allowed = AvailableTransitions.For(selected, _runtime.VaultConfig, me);
+            if (allowed.Count == 0)
+            {
+                MessageBox.Show(this, AvailableTransitions.ExplainNone(selected, _runtime.VaultConfig, me),
+                    "Durum / Onay", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var names = selected.Select(s => System.IO.Path.GetFileName(s.RelativePath)).ToList();
+            var header = (names.Count <= 3
+                             ? string.Join(", ", names)
+                             : string.Join(", ", names.Take(3)) + $" ve {names.Count - 3} dosya daha") +
+                         $" · {string.Join(", ", selected.Select(s => s.State.ToDisplayText()).Distinct())}";
+            var locked = selected.Where(s => s.IsLocked).ToList();
+            if (locked.Count > 0)
+            {
+                header += "\n⚠ Check-out durumda: " +
+                          string.Join(", ", locked.Take(3).Select(s => $"{System.IO.Path.GetFileName(s.RelativePath)} ({s.LockOwnerDisplayName})")) +
+                          ". Durum değişikliği için önce check-in ya da Undo Check-out gerekir.";
+            }
+
+            // Montaj kontrole gönderilecekse alt parçaları da gönderme seçeneği (onaylı olanlar tekrar onaya gelmez).
+            ChildSubmitPlan? childPlan = null;
+            var assemblies = selected.Where(s => !string.IsNullOrEmpty(s.FileId) &&
+                    !string.Equals(System.IO.Path.GetExtension(s.RelativePath), ".sldprt", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (allowed.Contains(WorkflowAction.SubmitForReview) && assemblies.Count > 0)
+                childPlan = ApprovalLevels.PlanChildSubmit(assemblies, _runtime.Db.GetAllFiles(), DependenciesOf);
+
+            using var dlg = new TransitionDialog(allowed, null, header,
+                a => AvailableTransitions.IsRuleOverride(selected, a, _runtime.VaultConfig, me), childPlan);
             if (dlg.ShowDialog(this) != DialogResult.OK)
                 return;
 
@@ -781,7 +892,9 @@ namespace PdmBridge.Agent.UI
                 resp = await _runtime.HandleIpcRequestAsync(new IpcRequest
                 {
                     Command = IpcCommandType.Transition,
-                    FilePaths = selected.Select(s => s.RelativePath).ToList(),
+                    FilePaths = selected.Select(s => s.RelativePath)
+                        .Concat(dlg.IncludeChildren && childPlan != null ? childPlan.ToSubmit.Select(c => c.RelativePath) : Enumerable.Empty<string>())
+                        .ToList(),
                     TransitionAction = dlg.SelectedAction,
                     Comment = dlg.Comment
                 }, CancellationToken.None);
@@ -809,6 +922,11 @@ namespace PdmBridge.Agent.UI
                 MessageBox.Show(this, resp.Message, "Durum Geçişi Sonucu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
+
+        /// <summary>Dosyanın tüm seviyelerdeki bağımlılıkları (yerel referans dizininden).</summary>
+        private IEnumerable<FileReferenceRecord> DependenciesOf(VaultFile f) =>
+            string.IsNullOrEmpty(f.FileId) ? Enumerable.Empty<FileReferenceRecord>()
+                : (IEnumerable<FileReferenceRecord>?)_runtime.ReferenceIndex?.GetChildren(f.FileId) ?? Enumerable.Empty<FileReferenceRecord>();
 
         private static WorkflowState? PredictTargetState(WorkflowAction action)
         {
@@ -845,7 +963,8 @@ namespace PdmBridge.Agent.UI
             var baseText =
                 $"Durum: {connState} | Kullanıcı: {_runtime.CurrentUser.EffectiveName} ({_runtime.CurrentUser.Email}) | " +
                 $"Sezon: {_runtime.VaultConfig.SeasonFolder} | Gösterilen Dosya: {_displayedFiles.Count}" +
-                (_outdatedCount > 0 ? $" | ⚠ Güncellenmesi gereken montaj: {_outdatedCount} (turuncu satırlar)" : string.Empty);
+                (_outdatedCount > 0 ? $" | ⚠ Güncellenmesi gereken montaj: {_outdatedCount} (turuncu satırlar)" : string.Empty) +
+                (_displayedFiles.Count(IsRejectedForMe) is int rej && rej > 0 ? $" | ⚠ Kontrolden size dönen: {rej}" : string.Empty);
 
             var text = !string.IsNullOrEmpty(_actionStatus) && DateTime.UtcNow < _actionStatusUntilUtc
                 ? $"{_actionStatus}   |   {baseText}"
@@ -1090,9 +1209,31 @@ namespace PdmBridge.Agent.UI
             };
             _previewImage.Controls.Add(_previewMessage);
 
-            HoverTips.SetStatic(_previewImage, "Çift tıkla: SOLIDWORKS'te aç");
-            HoverTips.SetStatic(_previewMessage, "Çift tıkla: SOLIDWORKS'te aç");
-            EventHandler open = (_, __) => { if (_previewFile != null) OpenLocalFile(_previewFile); };
+            HoverTips.SetStatic(_previewImage, "Tıkla: büyük göster · Çift tıkla: SOLIDWORKS'te aç");
+            HoverTips.SetStatic(_previewMessage, "Tıkla: büyük göster · Çift tıkla: SOLIDWORKS'te aç");
+            // Tek tık büyük önizleme, çift tık SOLIDWORKS: tek tık, çift tık süresi dolana kadar bekletilir.
+            var clickTimer = new System.Windows.Forms.Timer { Interval = SystemInformation.DoubleClickTime };
+            clickTimer.Tick += (_, __) =>
+            {
+                clickTimer.Stop();
+                ShowBigPreview();
+            };
+            FormClosed += (_, __) => clickTimer.Dispose();
+            MouseEventHandler click = (_, e) =>
+            {
+                if (e.Button != MouseButtons.Left)
+                    return;
+                clickTimer.Stop();
+                clickTimer.Start();
+            };
+            EventHandler open = (_, __) =>
+            {
+                clickTimer.Stop();
+                if (_previewFile != null)
+                    OpenLocalFile(_previewFile);
+            };
+            _previewImage.MouseClick += click;
+            _previewMessage.MouseClick += click;
             _previewImage.DoubleClick += open;
             _previewMessage.DoubleClick += open;
 
@@ -1130,14 +1271,56 @@ namespace PdmBridge.Agent.UI
             return panel;
         }
 
+        private ToolStripButton _btnApprovals = null!;
+        private PendingApprovalsForm? _approvalsForm;
+
+        /// <summary>Düğme yalnızca onay yetkisi olana görünür; metninde bekleyen dosya sayısı.</summary>
+        private void UpdateApprovalsButton(IReadOnlyList<VaultFile> all)
+        {
+            var me = _runtime.CurrentUser.Email;
+            bool can = PendingApprovals.CanApproveAnything(_runtime.VaultConfig, me);
+            _btnApprovals.Visible = can;
+            if (!can)
+            {
+                _approvalsForm?.Close();
+                return;
+            }
+            int n = PendingApprovals.For(all, _runtime.VaultConfig, me).Count;
+            _btnApprovals.Text = n > 0 ? $"✅ Bekleyen Onaylar ({n})" : "✅ Bekleyen Onaylar";
+            if (_btnApprovals.Font.Bold != n > 0)
+                _btnApprovals.Font = new Font(_btnApprovals.Font, n > 0 ? FontStyle.Bold : FontStyle.Regular);
+            _approvalsForm?.RefreshList();
+        }
+
+        private void ShowPendingApprovals()
+        {
+            if (_approvalsForm == null || _approvalsForm.IsDisposed)
+            {
+                _approvalsForm = new PendingApprovalsForm(_runtime, ShowDetailsFor, OpenLocalFile);
+                _approvalsForm.FormClosed += (_, __) => _approvalsForm = null;
+                _approvalsForm.VaultChanged += (_, __) => RefreshGrid();
+                _approvalsForm.Show(this);
+            }
+            else
+            {
+                if (_approvalsForm.WindowState == FormWindowState.Minimized)
+                    _approvalsForm.WindowState = FormWindowState.Normal;
+                _approvalsForm.Activate();
+            }
+        }
+
         private FileDetailsForm? _detailsForm;
 
         /// <summary>Sağ tık → Detaylar: seçili dosyanın detay penceresi (tek pencere, tekrar açılınca güncellenir).</summary>
         private void ShowDetailsForSelected()
         {
             var f = GetSelectedFiles().FirstOrDefault();
-            if (f == null)
-                return;
+            if (f != null)
+                ShowDetailsFor(f);
+        }
+
+        private void ShowDetailsFor(VaultFile f)
+        {
 
             if (_detailsForm == null || _detailsForm.IsDisposed)
             {
@@ -1147,6 +1330,7 @@ namespace PdmBridge.Agent.UI
                     Activate();
                 }, OpenLocalFile);
                 _detailsForm.FormClosed += (_, __) => _detailsForm = null;
+                _detailsForm.VaultChanged += (_, __) => RefreshGrid();
                 _detailsForm.ShowFile(f, push: false);
                 _detailsForm.Show(this);
             }
@@ -1198,6 +1382,226 @@ namespace PdmBridge.Agent.UI
             _previewMessage.Visible = !string.IsNullOrEmpty(message);
         }
 
+        private NotificationStack _notificationStack = null!;
+
+        private void PlaceNotifications()
+        {
+            if (_notificationStack == null)
+                return;
+            int margin = LogicalToDeviceUnits(14);
+            _notificationStack.Location = new Point(
+                Math.Max(0, ClientSize.Width - _notificationStack.Width - margin),
+                Math.Max(0, _statusLabel.Top - _notificationStack.Height - LogicalToDeviceUnits(10)));
+            _notificationStack.BringToFront();
+        }
+
+        /// <summary>Bildirime tıklanınca ilgili yere git (bildirim kapanmaz; kapatmak için ✕).</summary>
+        private void OpenNotification(PdmBridge.Core.Notifications.AppNotification n)
+        {
+            var f = _runtime.Db.GetAllFiles().FirstOrDefault(x =>
+                        !string.IsNullOrEmpty(n.FileId) && string.Equals(x.FileId, n.FileId, StringComparison.Ordinal))
+                    ?? (string.IsNullOrEmpty(n.RelativePath) ? null : _runtime.Db.GetByRelativePath(n.RelativePath));
+            switch (n.Kind)
+            {
+                case PdmBridge.Core.Notifications.NotificationKind.AwaitingYourApproval:
+                    ShowPendingApprovals();
+                    return;
+                case PdmBridge.Core.Notifications.NotificationKind.Rejected when f != null && IsRejectedForMe(f):
+                    _ = ShowRejectionAckAsync(f);
+                    return;
+                case PdmBridge.Core.Notifications.NotificationKind.Conflict when f != null:
+                    _ = ConflictPrompt.ShowAsync(this, _runtime, f.RelativePath);
+                    return;
+                default:
+                    if (f != null)
+                        SelectFileInGrid(f.RelativePath);
+                    return;
+            }
+        }
+
+        // Size kontrolden dönen dosyaların son notu (dosya + sürüm başına bir kez okunur).
+        private readonly Dictionary<string, string?> _rejectNotes = new Dictionary<string, string?>(StringComparer.Ordinal);
+
+        private bool IsRejectedForMe(VaultFile f) =>
+            !string.IsNullOrEmpty(f.RejectedFor) && f.State == WorkflowState.Calismada &&
+            string.Equals(f.RejectedFor.Trim(), _runtime.CurrentUser.Email?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Kontrole sizin gönderdiğiniz ve geri dönen dosya: Durum hücresinde uyarı, ipucunda notu.</summary>
+        private void MarkRejectedForMe(DataGridViewRow row, VaultFile f)
+        {
+            if (!IsRejectedForMe(f) || _pendingStateText.ContainsKey(f.RelativePath))
+                return;
+            var cell = row.Cells["State"];
+            cell.Value = "⚠ Reddedildi (Çalışmada)";
+            cell.Style.ForeColor = Color.FromArgb(180, 40, 20);
+            cell.Style.SelectionForeColor = Color.FromArgb(255, 235, 230);
+            cell.Style.Font = new Font(_grid.Font, FontStyle.Bold);
+            var key = f.FileId + "|" + f.Version + "|" + f.Revision;
+            if (_rejectNotes.TryGetValue(key, out var note))
+                cell.ToolTipText = RejectTip(note);
+            else
+            {
+                cell.ToolTipText = RejectTip(null);
+                _ = LoadRejectNoteAsync(key, f);
+            }
+        }
+
+        /// <summary>Red notunu gösterir; "Gördüm" denirse uyarı Drive'da ve yerelde kalkar, satır normal Çalışmada olur.</summary>
+        private async Task ShowRejectionAckAsync(VaultFile f)
+        {
+            var remote = _runtime.Remote;
+            var engine = _runtime.WorkflowEngine;
+            if (remote == null || engine == null)
+                return;
+
+            List<HistoryEntry> notes;
+            UseWaitCursor = true;
+            try
+            {
+                notes = FileDetailsForm.ReviewNotes(await remote.GetHistoryAsync(f.FileId, CancellationToken.None));
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Red notu okunamadı: {f.RelativePath}", ex);
+                notes = new List<HistoryEntry>();
+            }
+            finally
+            {
+                UseWaitCursor = false;
+            }
+
+            using (var dlg = new RejectionAckDialog(System.IO.Path.GetFileName(f.RelativePath), notes.FirstOrDefault(), notes.Count))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                    return;
+            }
+
+            (bool Success, string Message) res;
+            try
+            {
+                res = await engine.AcknowledgeRejectionAsync(f.RelativePath, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Red uyarısı kaldırılamadı: {f.RelativePath}", ex);
+                res = (false, ex.Message);
+            }
+            if (res.Success)
+                SetActionStatus("✔ " + res.Message, TimeSpan.FromSeconds(10));
+            else
+                MessageBox.Show(this, res.Message, "Red uyarısı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshGrid();
+        }
+
+        private static string RejectTip(string? note) =>
+            "Gönderdiğiniz dosya kontrolden geri döndü.\n" +
+            (note == null ? "Not yükleniyor…" : "Not: " + (string.IsNullOrWhiteSpace(note) ? "(not yazılmamış)" : note)) +
+            "\nDüzeltip tekrar kontrole gönderin. Çift tık: notu gör ve uyarıyı kaldır.";
+
+        private async Task LoadRejectNoteAsync(string key, VaultFile f)
+        {
+            string? note = string.Empty;
+            try
+            {
+                var remote = _runtime.Remote;
+                if (remote != null)
+                    note = FileDetailsForm.ReviewNotes(await remote.GetHistoryAsync(f.FileId, CancellationToken.None)).FirstOrDefault()?.Comment ?? string.Empty;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Red notu okunamadı: {f.RelativePath}", ex);
+            }
+            if (IsDisposed)
+                return;
+            _rejectNotes[key] = note;
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.Tag is VaultFile rf && rf.FileId == f.FileId)
+                    row.Cells["State"].ToolTipText = RejectTip(note);
+            }
+        }
+
+        /// <summary>Satırın Senk. hücresini hesaplar; yerel MD5 bilinmiyorsa arka planda hesaplatıp sonra tekrar çizer.</summary>
+        private void UpdateSyncCell(DataGridViewRow row, VaultFile f)
+        {
+            var full = GetLocalPath(f);
+            var ind = _syncCache.Evaluate(f, full, _runtime.CurrentUser.Email, IsOutdated(f), out var needsHash);
+            var cell = row.Cells["Sync"];
+            cell.Tag = ind;
+            cell.ToolTipText = ind.Tooltip;
+            _grid.InvalidateCell(cell);
+            if (needsHash)
+                _ = HashThenUpdateAsync(f.RelativePath, full);
+        }
+
+        /// <summary>Senk. sütunu en çok simgesi olan satıra göre daralır/genişler (çoğunlukla tek simge).</summary>
+        private void FitSyncColumn()
+        {
+            int max = 1;
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.Cells["Sync"].Tag is SyncIndicator ind)
+                    max = Math.Max(max, SyncIndicatorPainter.BadgeCount(ind));
+            }
+            var col = _grid.Columns["Sync"]!;
+            int width = SyncIndicatorPainter.ColumnWidth(LogicalToDeviceUnits(18), max);
+            if (col.Width != width)
+                col.Width = width;
+        }
+
+        private async Task HashThenUpdateAsync(string relativePath, string fullPath)
+        {
+            if (!await _syncCache.ComputeAsync(fullPath) || IsDisposed)
+                return;
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.Tag is VaultFile f && string.Equals(f.RelativePath, relativePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    UpdateSyncCell(row, f);
+                    break;
+                }
+            }
+        }
+
+        /// <summary>Drive'daki MD5'ler: senkron motorunun bellekteki dosya listesinden (ağ çağrısı yok; ilk açılışta liste yoksa çekilir).</summary>
+        private async Task LoadSyncTreeAsync()
+        {
+            var remote = _runtime.Remote;
+            if (remote == null || _syncTreeLoading)
+                return;
+            _syncTreeLoading = true;
+            try
+            {
+                var tree = await remote.GetCachedTreeAsync(System.Threading.CancellationToken.None);
+                if (IsDisposed)
+                    return;
+                _syncCache.SetRemoteTree(tree);
+                foreach (DataGridViewRow row in _grid.Rows)
+                {
+                    if (row.Tag is VaultFile f)
+                        UpdateSyncCell(row, f);
+                }
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Senk. durumu için Drive listesi alınamadı.", ex);
+            }
+            finally
+            {
+                _syncTreeLoading = false;
+            }
+        }
+
+        /// <summary>Seçili dosyanın önizlemesini büyük pencerede gösterir.</summary>
+        private void ShowBigPreview()
+        {
+            var f = _previewFile;
+            if (f == null || IsDisposed)
+                return;
+            GetThumbKey(f, out var full);
+            PreviewViewerForm.ShowFor(this, full, System.IO.Path.GetFileName(f.RelativePath), () => OpenLocalFile(f));
+        }
+
         private void UpdatePreview()
         {
             if (_previewImage == null)
@@ -1226,6 +1630,7 @@ namespace PdmBridge.Agent.UI
                 $"Klasör: {System.IO.Path.GetDirectoryName(f.RelativePath.Replace('/', '\\'))}";
 
             var key = GetThumbKey(f, out var full);
+            PreviewViewerForm.FollowIfOpen(full, System.IO.Path.GetFileName(f.RelativePath), () => OpenLocalFile(f));
             if (key == null)
             {
                 _previewKey = "missing|" + full;

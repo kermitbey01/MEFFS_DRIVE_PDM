@@ -25,6 +25,37 @@ namespace PdmBridge.Agent.UI
         public string? ApprovalText { get; set; }
         public bool IsCurrent { get; set; }
         public bool HasArchive => !string.IsNullOrEmpty(Entry.VersionArchiveFileId) || !string.IsNullOrEmpty(Entry.VersionArchivePath);
+        /// <summary>Bu sürümden oluşturulan diğer dosyalar ("Fork" olayları).</summary>
+        public List<HistoryEntry> ForksFromHere { get; } = new List<HistoryEntry>();
+        /// <summary>Grafik düzeni (şerit, çizgiler); LoadAsync doldurur.</summary>
+        public VersionGraphRow? Graph { get; set; }
+
+        /// <summary>Not sütununun başına eklenecek dal/bağlantı bilgisi (boş olabilir).</summary>
+        public string LinkText
+        {
+            get
+            {
+                var parts = new List<string>();
+                var label = string.IsNullOrEmpty(Entry.BranchLabel) ? string.Empty : $" [{Entry.BranchLabel}]";
+                if (Entry.RelatedKind == HistoryEntry.RelatedKindAssemblyBranch && Entry.RelatedVersion > 0)
+                {
+                    // Montaj dalıyla birlikte geri alınan parça.
+                    var date = Entry.RelatedVersionTimeUtc.HasValue
+                        ? $" ({Entry.RelatedVersionTimeUtc.Value.ToLocalTime():dd.MM.yyyy})"
+                        : string.Empty;
+                    parts.Add($"↩ v{Entry.BasedOnVersion} içeriğiyle yeni dal{label}: {Path.GetFileName(Entry.RelatedPath)} " +
+                              $"v{Entry.RelatedVersion}{date} sürümünden açılan montaj dalı yüzünden");
+                }
+                else if (Entry.BasedOnVersion > 0)
+                    parts.Add($"↩ v{Entry.BasedOnVersion}'ten devam{label}");
+                if (Entry.RelatedKind != HistoryEntry.RelatedKindAssemblyBranch &&
+                    !string.IsNullOrEmpty(Entry.RelatedFileId) && Entry.RelatedVersion > 0)
+                    parts.Add($"⑂ {Path.GetFileName(Entry.RelatedPath)} v{Entry.RelatedVersion}'ten türetildi");
+                foreach (var f in ForksFromHere)
+                    parts.Add($"⑂ → {Path.GetFileName(f.RelatedPath)} oluşturuldu");
+                return string.Join("\n", parts);
+            }
+        }
     }
 
     /// <summary>
@@ -51,7 +82,11 @@ namespace PdmBridge.Agent.UI
                 .GroupBy(h => h.Version)
                 .ToDictionary(g => g.Key, g => g.OrderBy(h => h.TimestampUtc).Last());
 
-            return history
+            var forks = history
+                .Where(h => h.EventType == "Fork" && !string.IsNullOrEmpty(h.RelatedPath))
+                .ToLookup(h => h.Version);
+
+            var rows = history
                 .Where(h => h.EventType == "CheckIn" && h.Version > 0)
                 .GroupBy(h => h.Version)
                 .Select(g => g.OrderBy(h => h.TimestampUtc).Last())
@@ -65,6 +100,17 @@ namespace PdmBridge.Agent.UI
                         : null
                 })
                 .ToList();
+
+            foreach (var r in rows)
+                r.ForksFromHere.AddRange(forks[r.Version]);
+
+            // Git benzeri grafik: ana hat (bugünkü sürümün ataları) ve terk edilmiş dallar.
+            var graph = VersionGraph.Build(
+                rows.Select(r => new VersionNodeInput { Version = r.Version, BasedOnVersion = r.Entry.BasedOnVersion }),
+                file.Version).ToDictionary(g => g.Version);
+            foreach (var r in rows)
+                r.Graph = graph.TryGetValue(r.Version, out var g) ? g : null;
+            return rows;
         }
 
         /// <summary>

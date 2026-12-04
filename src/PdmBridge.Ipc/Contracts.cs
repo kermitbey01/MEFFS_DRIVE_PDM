@@ -41,6 +41,12 @@ namespace PdmBridge.Ipc
         /// Montaj SOLIDWORKS'te açıkken bileşenler sayılarak doldurulur; yoksa adet "bilinmiyor" kaydedilir.
         /// </summary>
         public Dictionary<string, Dictionary<string, int>> ReferenceQuantitiesByFile { get; set; } = new Dictionary<string, Dictionary<string, int>>();
+
+        /// <summary>
+        /// Check-in: parçaların SOLIDWORKS'ün hesapladığı malzeme, kütle ve ölçüleri (dosya yolu → özellikler). Parça
+        /// SOLIDWORKS'te açıkken görev panelinden doldurulur; Detaylar penceresinde gösterilir.
+        /// </summary>
+        public Dictionary<string, PartPhysicalProperties> PhysicalPropertiesByFile { get; set; } = new Dictionary<string, PartPhysicalProperties>();
         public string Comment { get; set; } = string.Empty;
         public WorkflowAction TransitionAction { get; set; }
     }

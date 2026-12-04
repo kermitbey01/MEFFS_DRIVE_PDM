@@ -25,6 +25,8 @@ namespace PdmBridge.SwAddin.TaskPane
         private object? _swAppObj;
         private readonly PipeClient _pipeClient = new PipeClient();
         private DocumentEvents? _docEvents;
+        private UncheckedEditWatcher? _editWatcher;
+        private readonly Label _unsavedBanner;
         private readonly Label _lblActiveDoc;
         private readonly Label _lblStateBadge;
         private readonly DataGridView _depsGrid;
@@ -110,8 +112,31 @@ namespace PdmBridge.SwAddin.TaskPane
             _depsGrid.Columns.Add("State", "Durum");
             _depsGrid.Columns.Add("Lock", "Kilitleyen");
 
+            // Check-out edilmeden değiştirilmiş (kaydedilemeyecek) dosyalar: tıklanınca check-out tekrar önerilir.
+            _unsavedBanner = new Label
+            {
+                Dock = DockStyle.Top,
+                AutoSize = false,
+                Height = 0,
+                Visible = false,
+                Padding = new Padding(8, 6, 8, 6),
+                BackColor = Color.FromArgb(255, 228, 220),
+                ForeColor = Color.FromArgb(150, 30, 10),
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            _unsavedBanner.Click += (_, __) => RunSafe("Check-out önerisi", async () =>
+            {
+                if (_editWatcher != null)
+                {
+                    await _editWatcher.RePromptAsync();
+                    UpdateUnsavedBanner();
+                }
+            });
+
             Controls.Add(_depsGrid);
             Controls.Add(buttonPanel);
+            Controls.Add(_unsavedBanner);
             Controls.Add(headerPanel);
 
             _pollTimer = new Timer { Interval = 4000 };
@@ -124,6 +149,12 @@ namespace PdmBridge.SwAddin.TaskPane
                 try
                 {
                     await RefreshActiveDocumentStatusAsync(isPeriodicPoll: true);
+                    // Unutulan check-out: açık belgelerde check-out edilmeden yapılan değişiklikleri yakala.
+                    if (_editWatcher != null)
+                    {
+                        await _editWatcher.PollAsync();
+                        UpdateUnsavedBanner();
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -134,6 +165,20 @@ namespace PdmBridge.SwAddin.TaskPane
         }
 
         private bool _refreshInProgress;
+
+        private void UpdateUnsavedBanner()
+        {
+            var files = _editWatcher?.Unsaveable ?? (IReadOnlyList<string>)Array.Empty<string>();
+            if (files.Count == 0)
+            {
+                _unsavedBanner.Visible = false;
+                return;
+            }
+            var names = string.Join(", ", files.Take(3).Select(Path.GetFileName)) + (files.Count > 3 ? $" +{files.Count - 3}" : string.Empty);
+            _unsavedBanner.Text = $"⚠ Kaydedilemeyecek değişiklik: {names}\nCheck-out edilmedi. Tıklayın: check-out / ne yapmalı";
+            _unsavedBanner.Height = 46;
+            _unsavedBanner.Visible = true;
+        }
 
         /// <summary>
         /// Olaylar SOLIDWORKS'ün (MFC) mesaj döngüsünden gelir; orada WinForms senkronizasyon bağlamı kurulu olmayabilir.
@@ -173,6 +218,7 @@ namespace PdmBridge.SwAddin.TaskPane
         {
             _swAppObj = swAppObj;
             _docEvents = new DocumentEvents(swAppObj, _pipeClient);
+            _editWatcher = new UncheckedEditWatcher(swAppObj, _pipeClient);
             _pollTimer.Start();
             EnsureUiSyncContext(); // ConnectToSW'den, UI iş parçacığında çağrılır
             _ = RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
@@ -181,6 +227,8 @@ namespace PdmBridge.SwAddin.TaskPane
         public void Detach()
         {
             _pollTimer.Stop();
+            SwHostHelper.UnhookClosedDocuments(Array.Empty<string>()); // kaydetme olayı bağlantılarının hepsini kaldır
+            _editWatcher = null;
             _swAppObj = null;
         }
 
@@ -450,6 +498,7 @@ namespace PdmBridge.SwAddin.TaskPane
             // seçili parçalara da yazmak, parçaları birbirinin içinde kullanılıyor gibi gösterirdi.
             var depsByFile = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var qtyByFile = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+            var physicalByFile = new Dictionary<string, PartPhysicalProperties>(StringComparer.OrdinalIgnoreCase);
             foreach (var t in targets)
             {
                 depsByFile[t] = SwHostHelper.GetDocumentDependencies(_swAppObj, t).ToList();
@@ -457,6 +506,10 @@ namespace PdmBridge.SwAddin.TaskPane
                 var qty = SwHostHelper.GetComponentQuantities(_swAppObj, t);
                 if (qty != null)
                     qtyByFile[t] = qty;
+                // Detaylar penceresi için malzeme, ağırlık ve ölçüler (parça SOLIDWORKS'te açıkken).
+                var physical = SwHostHelper.GetPartPhysicalProperties(_swAppObj, t);
+                if (physical != null)
+                    physicalByFile[t] = physical;
             }
 
             string? comment = PromptForText(
@@ -473,6 +526,7 @@ namespace PdmBridge.SwAddin.TaskPane
                 FilePaths = targets,
                 ReferencePathsByFile = depsByFile,
                 ReferenceQuantitiesByFile = qtyByFile,
+                PhysicalPropertiesByFile = physicalByFile,
                 Comment = comment
             });
 
@@ -783,6 +837,10 @@ namespace PdmBridge.SwAddin.TaskPane
                 var qty = SwHostHelper.GetComponentQuantities(_swAppObj, full);
                 if (qty != null)
                     quantities[full] = qty;
+                var physicals = new Dictionary<string, PartPhysicalProperties>(StringComparer.OrdinalIgnoreCase);
+                var phys = SwHostHelper.GetPartPhysicalProperties(_swAppObj, full);
+                if (phys != null)
+                    physicals[full] = phys;
 
                 var resp = await _pipeClient.SendAsync(new IpcRequest
                 {
@@ -790,6 +848,7 @@ namespace PdmBridge.SwAddin.TaskPane
                     FilePaths = new List<string> { full },
                     ReferencePaths = refs,
                     ReferenceQuantitiesByFile = quantities,
+                    PhysicalPropertiesByFile = physicals,
                     Comment = $"Kasaya alındı ({top})"
                 });
 

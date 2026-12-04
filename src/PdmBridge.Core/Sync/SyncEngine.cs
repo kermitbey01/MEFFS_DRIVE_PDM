@@ -50,6 +50,15 @@ namespace PdmBridge.Core.Sync
 
         public event EventHandler<SyncSummary>? SyncCompleted;
         public event EventHandler<string>? NotificationRaised;
+
+        /// <summary>
+        /// Çakışmada çağrılır (göreli yol, neden). true dönerse dosyaya dokunulmaz, kullanıcı karar verene kadar bekler
+        /// (bkz. ConflictService). Atanmamışsa eski davranış: yerel hal .conflict kopyasına alınıp Drive'daki indirilir.
+        /// </summary>
+        public Func<string, string, bool>? ConflictHandler { get; set; }
+
+        /// <summary>Karar bekleyen çakışma: senkron bu dosya için hiçbir eylem uygulamaz (üzerine yazmaz).</summary>
+        public Func<string, bool>? IsConflictPending { get; set; }
         public event EventHandler<bool>? ConnectivityChanged;
 
         public bool IsOffline { get; private set; }
@@ -297,6 +306,7 @@ namespace PdmBridge.Core.Sync
                 LastCheckInBy = item.LastCheckInBy,
                 ApprovedBy = item.ApprovedBy,
                 ApprovedAtUtc = item.ApprovedAtUtc,
+                RejectedFor = item.RejectedFor,
                 LastUpdatedUtc = item.ModifiedTimeUtc,
                 Status = lockedByMe
                     ? LocalSyncStatus.CheckedOutByMe
@@ -384,6 +394,10 @@ namespace PdmBridge.Core.Sync
 
         private async Task<SyncSummary> ApplyActionsAsync(IReadOnlyList<SyncAction> actions, CancellationToken ct)
         {
+            // Kullanıcı kararı bekleyen çakışmalara dokunulmaz (indirme dosyanın üzerine yazardı).
+            if (IsConflictPending != null)
+                actions = actions.Where(a => !IsConflictPending(a.RelativePath)).ToList();
+
             var summary = new SyncSummary();
             var maxParallel = Math.Max(1, _config.MaxParallelDownloads);
             using var downloadLimiter = new SemaphoreSlim(maxParallel, maxParallel);
@@ -427,6 +441,17 @@ namespace PdmBridge.Core.Sync
                     case SyncActionType.Conflict:
                     {
                         summary.ConflictCount++;
+                        if (ConflictHandler != null && File.Exists(fullPath) && ConflictHandler(action.RelativePath, action.Reason))
+                        {
+                            // Kullanıcı karar verecek (bilgisayardaki mi, kasadaki mi): dosyaya ve kayda dokunulmaz.
+                            var existing = _db.GetByRelativePath(action.RelativePath);
+                            if (existing != null)
+                            {
+                                existing.Status = LocalSyncStatus.Conflict;
+                                _db.UpsertFile(existing);
+                            }
+                            break;
+                        }
                         if (File.Exists(fullPath))
                         {
                             var conflictPath = BuildConflictFilePath(fullPath, _currentUser.EffectiveName);

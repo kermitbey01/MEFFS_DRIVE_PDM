@@ -11,6 +11,7 @@ using PdmBridge.Core.Auth;
 using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Models;
 using PdmBridge.Core.Vault;
+using PdmBridge.Core.Workflow;
 
 namespace PdmBridge.Agent.UI
 {
@@ -96,85 +97,235 @@ namespace PdmBridge.Agent.UI
     {
         private readonly ComboBox _actionCombo;
         private readonly TextBox _commentBox;
+        private readonly Label _description;
+        private readonly Label _commentLabel;
+        private readonly List<WorkflowAction> _actions;
 
-        private static readonly (WorkflowAction Action, string Label)[] ActionItems =
-        {
-            (WorkflowAction.SubmitForReview, "Kontrole Gönder (Çalışmada -> Kontrolde)"),
-            (WorkflowAction.Approve, "Onayla ve Revizyonu Artır (Kontrolde -> Onaylandı, Rev 01, 02...)"),
-            (WorkflowAction.Reject, "Reddet ve Çalışmaya Geri Gönder (Kontrolde -> Çalışmada)"),
-            (WorkflowAction.StartNewRevision, "Yeni Revizyon Başlat (Onaylandı -> Çalışmada)"),
-            (WorkflowAction.MarkObsolete, "İptal Et / Obsolete (Yönetici)"),
-            (WorkflowAction.RestoreToWork, "İptalden Çalışmaya Geri Al (Yönetici)")
-        };
+        private static readonly Dictionary<WorkflowAction, (string Label, string Description)> Texts =
+            new Dictionary<WorkflowAction, (string, string)>
+            {
+                [WorkflowAction.SubmitForReview] = ("Kontrole Gönder (Çalışmada → Kontrolde)",
+                    "Tasarım bitti, kontrol edilsin. Dosya donar (kimse check-out edemez) ve onaylayıcıların \"Bekleyen Onaylar\" " +
+                    "listesine düşer."),
+                [WorkflowAction.Approve] = ("Onayla (Kontrolde → Onaylandı, revizyon artar)",
+                    "Dosyanın resmi hali bu olur ve revizyon bir artar (Rev 00 → 01). Montaj/çizimde kullandığı parçalar onaylı " +
+                    "olmalı ya da onlarla birlikte seçilmeli."),
+                [WorkflowAction.Reject] = ("Reddet (Kontrolde → Çalışmada)",
+                    "Dosya tasarımcıya geri döner, revizyon değişmez. Açıklamaya neyin düzeltileceğini yazın; geçmişte kalır."),
+                [WorkflowAction.StartNewRevision] = ("Yeni Revizyon Başlat (Onaylandı → Çalışmada)",
+                    "Onaylı dosya yeniden düzenlenebilir olur. Revizyon numarası şimdi değil, değişiklik tekrar onaylanınca artar; " +
+                    "onaylı hali arşivde kalır."),
+                [WorkflowAction.MarkObsolete] = ("İptal Et / Obsolete (→ İptal)",
+                    "Dosya artık kullanılmıyor olarak işaretlenir ve donar. Silinmez, gizlenmez, geçmişi korunur. İptal edilmiş " +
+                    "parçayı kullanan montaj onaylanamaz."),
+                [WorkflowAction.RestoreToWork] = ("İptalden Çalışmaya Geri Al (İptal → Çalışmada)",
+                    "İptal edilmiş dosya yeniden düzenlenebilir olur (yanlışlıkla iptal edildiyse ya da tekrar gerekirse).")
+            };
 
-        public WorkflowAction SelectedAction => ActionItems[_actionCombo.SelectedIndex].Action;
+        /// <summary>Yöneticinin akış dışı geçişleri (seçili dosyaların durumuna göre).</summary>
+        private static readonly Dictionary<WorkflowAction, (string Label, string Description)> OverrideTexts =
+            new Dictionary<WorkflowAction, (string, string)>
+            {
+                [WorkflowAction.SubmitForReview] = ("⚠ Tekrar Kontrole Al (→ Kontrolde)",
+                    "Dosya yeniden kontrol aşamasına alınır, revizyon değişmez; onaylanırsa revizyon bir artar."),
+                [WorkflowAction.Approve] = ("⚠ Doğrudan Onayla (→ Onaylandı, kontrol atlanır)",
+                    "Kontrol aşaması atlanır, revizyon bir artar. Kullandığı parçaların onaylı olması kuralı yine geçerli."),
+                [WorkflowAction.MarkObsolete] = ("⚠ İptal Et (Kontrolde → İptal)",
+                    "Kontroldeki dosya reddedilmeden iptal edilir. Silinmez, gizlenmez, geçmişi korunur.")
+            };
+
+        private readonly Func<WorkflowAction, bool> _isOverride;
+        private readonly CheckBox? _includeChildren;
+
+        /// <summary>Kontrole gönderirken montajların alt parçaları da gönderilsin.</summary>
+        public bool IncludeChildren => _includeChildren != null && _includeChildren.Enabled && _includeChildren.Checked &&
+                                       SelectedAction == WorkflowAction.SubmitForReview;
+        private bool SelectedIsOverride => _isOverride(SelectedAction);
+
+        public WorkflowAction SelectedAction => _actions[_actionCombo.SelectedIndex];
         public string Comment => _commentBox.Text.Trim();
 
-        public TransitionDialog(WorkflowAction defaultAction = WorkflowAction.SubmitForReview)
+        /// <summary>Tüm işlemleri gösterir (dosya/yetki bilgisinin olmadığı komut satırı yolu).</summary>
+        private static string DescribeChildPlan(ChildSubmitPlan plan)
         {
+            string Names(IEnumerable<VaultFile> files) => string.Join(", ", files.Select(f => Path.GetFileName(f.RelativePath)));
+            var lines = new List<string>
+            {
+                "Montaj, kullandığı her parça onaylanmadan onaylanamaz. İşaretliyse alt parçalar montajla birlikte kontrole " +
+                "gider: onaylayıcı önce parçaları (birincil onay), sonra alt montajları ve montajı (ikincil, üçüncül…) onaylar."
+            };
+            if (plan.ToSubmit.Count > 0)
+                lines.Add($"• Gönderilecek ({plan.ToSubmit.Count}): {Names(plan.ToSubmit)}");
+            else
+                lines.Add("• Gönderilecek alt parça yok.");
+            if (plan.AlreadyApproved.Count > 0)
+                lines.Add($"• Zaten onaylı, tekrar onaya gelmez, revizyonu değişmez ({plan.AlreadyApproved.Count}): {Names(plan.AlreadyApproved)}");
+            if (plan.AlreadyInReview.Count > 0)
+                lines.Add($"• Zaten kontrolde ({plan.AlreadyInReview.Count}): {Names(plan.AlreadyInReview)}");
+            foreach (var (name, reason) in plan.CannotSubmit)
+                lines.Add($"⛔ {name}: {reason}");
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        public TransitionDialog(WorkflowAction defaultAction = WorkflowAction.SubmitForReview)
+            : this(AvailableTransitions.Order, defaultAction, null, null)
+        {
+        }
+
+        /// <param name="allowed">Gösterilecek işlemler (seçili dosyaların durumuna ve kullanıcının yetkisine göre).</param>
+        /// <param name="header">Üstte gösterilecek bilgi (seçili dosyalar, uyarılar).</param>
+        /// <param name="isOverride">İşlem yöneticinin akış dışı yetkisiyle mi yapılıyor (uyarı + zorunlu gerekçe).</param>
+        public TransitionDialog(IReadOnlyList<WorkflowAction> allowed, WorkflowAction? defaultAction, string? header,
+            Func<WorkflowAction, bool>? isOverride, ChildSubmitPlan? childPlan = null)
+        {
+            _isOverride = isOverride ?? (_ => false);
             HoverTips.Install(this); // Yerleşik ipuçları pencere değişince asılı kalıyordu
             // Kodla çizilen formlarda ölçek bilgisi yoksa %125/%150 ekranlarda yazılar büyür ama sabit piksel boyutları büyümez.
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
+            _actions = allowed.Count > 0 ? allowed.ToList() : AvailableTransitions.Order.ToList();
 
             Text = "PDM Bridge — Durum ve Revizyon Geçişi";
-            Size = new Size(520, 310);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
+            ShowInTaskbar = false;
 
-            var lblAction = new Label
+            int y = 12;
+            var controls = new List<Control>();
+            if (!string.IsNullOrEmpty(header))
             {
-                Text = "Uygulanacak iş akışı adımı:",
-                Location = new Point(14, 16),
-                AutoSize = true
-            };
+                var size = TextRenderer.MeasureText(header, Font, new Size(475, int.MaxValue), TextFormatFlags.WordBreak);
+                controls.Add(new Label { Text = header, Location = new Point(14, y), Size = new Size(475, size.Height + 4) });
+                y += size.Height + 12;
+            }
 
+            controls.Add(new Label { Text = "Uygulanacak iş akışı adımı:", Location = new Point(14, y), AutoSize = true });
+            y += 22;
             _actionCombo = new ComboBox
             {
-                Location = new Point(14, 40),
+                Location = new Point(14, y),
                 Size = new Size(475, 28),
                 DropDownStyle = ComboBoxStyle.DropDownList
             };
-            foreach (var item in ActionItems)
-                _actionCombo.Items.Add(item.Label);
+            foreach (var a in _actions)
+                _actionCombo.Items.Add(_isOverride(a) && OverrideTexts.ContainsKey(a) ? OverrideTexts[a].Label : Texts[a].Label);
+            controls.Add(_actionCombo);
+            y += 32;
 
-            int defaultIdx = Array.FindIndex(ActionItems, x => x.Action == defaultAction);
-            _actionCombo.SelectedIndex = defaultIdx >= 0 ? defaultIdx : 0;
-
-            var lblComment = new Label
+            _description = new Label
             {
-                Text = "Onay / Kontrol / Red açıklaması:",
-                Location = new Point(14, 80),
-                AutoSize = true
+                Location = new Point(14, y),
+                Size = new Size(475, 64),
+                ForeColor = Color.FromArgb(80, 80, 80)
             };
+            controls.Add(_description);
+            y += 70;
 
+            _commentLabel = new Label { Location = new Point(14, y), AutoSize = true };
+            controls.Add(_commentLabel);
+            y += 22;
             _commentBox = new TextBox
             {
-                Location = new Point(14, 104),
-                Size = new Size(475, 110),
+                Location = new Point(14, y),
+                Size = new Size(475, 90),
                 Multiline = true,
                 ScrollBars = ScrollBars.Vertical
             };
+            controls.Add(_commentBox);
+            y += 102;
 
-            var btnOk = new Button
+            // Montaj kontrole gönderilirken alt parçalar: onaylayıcı önce parçaları (birincil), sonra montajı onaylar.
+            if (childPlan != null && !childPlan.IsEmpty)
             {
-                Text = "Uygula",
-                DialogResult = DialogResult.OK,
-                Location = new Point(305, 228),
-                Size = new Size(90, 32)
-            };
+                _includeChildren = new CheckBox
+                {
+                    Text = $"Alt parçaları ve alt montajları da kontrole gönder ({childPlan.ToSubmit.Count})",
+                    Location = new Point(14, y),
+                    AutoSize = true,
+                    Checked = childPlan.ToSubmit.Count > 0,
+                    Enabled = childPlan.ToSubmit.Count > 0,
+                    Font = new Font(Font, FontStyle.Bold)
+                };
+                controls.Add(_includeChildren);
+                y += 26;
+                var details = new TextBox
+                {
+                    Location = new Point(14, y),
+                    Size = new Size(475, 110),
+                    Multiline = true,
+                    ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    BackColor = SystemColors.Window,
+                    Text = DescribeChildPlan(childPlan)
+                };
+                controls.Add(details);
+                y += 118;
+                _actionCombo.SelectedIndexChanged += (_, __) =>
+                {
+                    bool submit = SelectedAction == WorkflowAction.SubmitForReview;
+                    _includeChildren.Enabled = submit && childPlan.ToSubmit.Count > 0;
+                    details.Enabled = submit;
+                };
+            }
 
+            var btnOk = new Button { Text = "Uygula", Location = new Point(305, y), Size = new Size(90, 32) };
             var btnCancel = new Button
             {
-                Text = "İptal",
+                Text = "Vazgeç",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(400, 228),
+                Location = new Point(400, y),
                 Size = new Size(89, 32)
             };
+            btnOk.Click += (_, __) =>
+            {
+                if (SelectedAction == WorkflowAction.Reject && Comment.Length == 0)
+                {
+                    MessageBox.Show(this, "Red gerekçesi yazın (tasarımcı neyi düzelteceğini görsün).", Text,
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (SelectedIsOverride)
+                {
+                    if (Comment.Length == 0)
+                    {
+                        MessageBox.Show(this, "Kural dışı geçiş için gerekçe yazın; geçmişe işlenecek.", Text,
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    if (MessageBox.Show(this, "Bu geçiş normal onay akışının dışında. Yönetici yetkinizle yapılacak ve " +
+                            "dosyanın geçmişine \"kural dışı geçiş\" olarak işlenecek.\n\nDevam edilsin mi?", Text,
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                        return;
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            controls.Add(btnOk);
+            controls.Add(btnCancel);
+            ClientSize = new Size(503, y + 44);
 
-            Controls.AddRange(new Control[] { lblAction, _actionCombo, lblComment, _commentBox, btnOk, btnCancel });
+            _actionCombo.SelectedIndexChanged += (_, __) =>
+            {
+                var a = SelectedAction;
+                bool ov = SelectedIsOverride;
+                _description.Text = ov && OverrideTexts.ContainsKey(a)
+                    ? "Kural dışı geçiş (yönetici yetkisi): " + OverrideTexts[a].Description + " Gerekçe zorunlu; geçmişe ayrıca işlenir."
+                    : Texts[a].Description;
+                _description.ForeColor = ov ? Color.FromArgb(190, 90, 0) : Color.FromArgb(80, 80, 80);
+                _commentLabel.Text = ov
+                    ? "Gerekçe (zorunlu, kural dışı geçiş):"
+                    : a == WorkflowAction.Reject
+                    ? "Red gerekçesi (zorunlu):"
+                    : a == WorkflowAction.MarkObsolete
+                        ? "İptal nedeni (ör. yerine pim_C kullanılıyor):"
+                        : "Açıklama (isteğe bağlı):";
+            };
+            int defaultIdx = defaultAction.HasValue ? _actions.IndexOf(defaultAction.Value) : -1;
+            _actionCombo.SelectedIndex = defaultIdx >= 0 ? defaultIdx : 0;
+
+            Controls.AddRange(controls.ToArray());
             AcceptButton = btnOk;
             CancelButton = btnCancel;
         }

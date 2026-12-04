@@ -566,7 +566,9 @@ namespace PdmBridge.Core.Remote
 
             var updateReq = _service.Files.Update(meta, fileId, content, "application/octet-stream");
             updateReq.SupportsAllDrives = true;
-            updateReq.KeepRevisionForever = true;
+            // Drive revizyonu sabitlenmez: her sürümün kalıcı kopyası _Versiyonlar arşivinde. Sabitlemek depoyu iki katına çıkarır ve
+            // Drive dosya başına en fazla 200 sabit revizyona izin verdiği için 200. check-in'den sonra yükleme hata verirdi.
+            updateReq.KeepRevisionForever = false;
             updateReq.Fields = DefaultFileFields;
 
             var uploadProgress = await updateReq.UploadAsync(ct).ConfigureAwait(false);
@@ -608,7 +610,7 @@ namespace PdmBridge.Core.Remote
 
             var createReq = _service.Files.Create(meta, content, "application/octet-stream");
             createReq.SupportsAllDrives = true;
-            createReq.KeepRevisionForever = true;
+            createReq.KeepRevisionForever = false;
             createReq.Fields = DefaultFileFields;
 
             var progress = await createReq.UploadAsync(ct).ConfigureAwait(false);
@@ -627,11 +629,16 @@ namespace PdmBridge.Core.Remote
             string? checkInByEmail,
             string? approvedByEmail,
             DateTime? approvedAtUtc,
-            CancellationToken ct)
+            CancellationToken ct,
+            string? rejectedFor = null)
         {
+            var props = BuildAppProperties(state, revision, version, checkInByEmail, approvedByEmail, approvedAtUtc);
+            // Red işareti: null = değiştirme, "" = temizle (boş değer "reddedilmemiş" sayılır).
+            if (rejectedFor != null)
+                props["pdmRejectedFor"] = rejectedFor;
             var meta = new DriveFile
             {
-                AppProperties = BuildAppProperties(state, revision, version, checkInByEmail, approvedByEmail, approvedAtUtc)
+                AppProperties = props
             };
 
             var req = _service.Files.Update(meta, fileId);
@@ -1212,6 +1219,7 @@ namespace PdmBridge.Core.Remote
                 : 1;
             var checkInBy = props != null && props.TryGetValue("pdmCheckInBy", out var cb) ? cb : string.Empty;
             var approvedBy = props != null && props.TryGetValue("pdmApprovedBy", out var ab) ? ab : string.Empty;
+            var rejectedFor = props != null && props.TryGetValue("pdmRejectedFor", out var rf) ? rf ?? string.Empty : string.Empty;
             DateTime? approvedAt = null;
             if (props != null && props.TryGetValue("pdmApprovedAt", out var aa) &&
                 DateTime.TryParse(aa, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedDt))
@@ -1236,7 +1244,8 @@ namespace PdmBridge.Core.Remote
                 Version = ver,
                 LastCheckInBy = checkInBy,
                 ApprovedBy = approvedBy,
-                ApprovedAtUtc = approvedAt
+                ApprovedAtUtc = approvedAt,
+                RejectedFor = rejectedFor
             };
         }
 

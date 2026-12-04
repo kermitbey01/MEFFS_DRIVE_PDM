@@ -18,7 +18,7 @@ namespace PdmBridge.Agent.UI
     /// montajlar. Listedeki bir dosyaya çift tıklamak o dosyanın detaylarına geçer (← Geri ile dönülür).
     /// Tek pencere kullanılır; Gezgin açıkken yeni bir dosya için tekrar "Detaylar" denirse aynı pencere güncellenir.
     /// </summary>
-    internal sealed class FileDetailsForm : Form
+    internal sealed partial class FileDetailsForm : Form
     {
         private readonly AgentRuntime _runtime;
         private readonly Action<string> _showInMainGrid;
@@ -86,14 +86,24 @@ namespace PdmBridge.Agent.UI
             MakeButton("SOLIDWORKS'te aç", (_, __) => { if (_file != null) _openInSolidWorks(_file); });
 
             // ── Başlık: önizleme + bilgiler ──────────────────────────────
-            var header = new Panel { Dock = DockStyle.Top, Height = 172, Padding = new Padding(10, 10, 10, 6) };
+            var header = new Panel { Dock = DockStyle.Top, Height = 204, Padding = new Padding(10, 10, 10, 6) };
             _thumb = new PictureBox
             {
                 Dock = DockStyle.Left,
                 Width = 156,
                 SizeMode = PictureBoxSizeMode.Zoom,
                 BackColor = Color.White,
-                BorderStyle = BorderStyle.FixedSingle
+                BorderStyle = BorderStyle.FixedSingle,
+                Cursor = Cursors.Hand
+            };
+            HoverTips.SetStatic(_thumb, "Tıkla: büyük göster");
+            _thumb.Click += (_, __) =>
+            {
+                var f = _file;
+                if (f == null)
+                    return;
+                var full = Path.Combine(_runtime.ClientSettings.LocalVaultPath, f.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                PreviewViewerForm.ShowFor(this, full, Path.GetFileName(f.RelativePath), () => _openInSolidWorks(f));
             };
             var infoPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(14, 0, 0, 0) };
             _title = new EllipsisLabel
@@ -105,6 +115,7 @@ namespace PdmBridge.Agent.UI
             };
             _info = new EllipsisLabel { Dock = DockStyle.Fill, ForeColor = Color.FromArgb(55, 55, 55) };
             infoPanel.Controls.Add(_info);
+            infoPanel.Controls.Add(CreatePhysicalLabel()); // malzeme, ağırlık, ölçüler (parça)
             infoPanel.Controls.Add(_title);
             header.Controls.Add(infoPanel);
             header.Controls.Add(_thumb);
@@ -164,7 +175,13 @@ namespace PdmBridge.Agent.UI
             _btnOpenVersion = new Button { Text = "Seçili sürümü aç", AutoSize = true, Height = 28, Enabled = false };
             _btnOpenVersion.Click += async (_, __) => await OpenSelectedVersionAsync();
             _versionsStatus = new Label { AutoSize = true, Margin = new Padding(10, 8, 0, 0), ForeColor = Color.FromArgb(90, 90, 90) };
+            _btnContinue = new Button { Text = "↩ Bu sürümden devam et…", AutoSize = true, Height = 28, Enabled = false };
+            _btnContinue.Click += async (_, __) => await ContinueFromSelectedAsync();
+            _btnFork = new Button { Text = "⑂ Bu sürümden yeni dosya…", AutoSize = true, Height = 28, Enabled = false };
+            _btnFork.Click += async (_, __) => await ForkFromSelectedAsync();
             versionsBar.Controls.Add(_btnOpenVersion);
+            versionsBar.Controls.Add(_btnContinue);
+            versionsBar.Controls.Add(_btnFork);
             versionsBar.Controls.Add(_versionsStatus);
             _versionsGrid = VersionsGrid();
             _tabVersions = new TabPage("Sürümler") { Padding = new Padding(10, 4, 10, 4) };
@@ -176,10 +193,13 @@ namespace PdmBridge.Agent.UI
             _tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(14, 4) };
             _tabs.TabPages.Add(tabUsage);
             _tabs.TabPages.Add(_tabVersions);
+            _tabs.TabPages.Add(BuildNotesTab());
             _tabs.SelectedIndexChanged += (_, __) =>
             {
                 if (_tabs.SelectedTab == _tabVersions)
                     _ = EnsureVersionsLoadedAsync();
+                else if (_tabs.SelectedTab == _tabNotes)
+                    _ = EnsureNotesLoadedAsync();
             };
 
             Controls.Add(_tabs);
@@ -222,10 +242,15 @@ namespace PdmBridge.Agent.UI
             _file = file;
             _highlightAfterVersion = highlightAfterVersion;
             _versionsLoadedKey = null;
+            _notesLoadedKey = null;
             EnsureSubscribed();
             Render(reloadThumbnail: true);
             if (highlightAfterVersion > 0 && _tabs.SelectedTab != _tabVersions)
                 _tabs.SelectedTab = _tabVersions; // SelectedIndexChanged yüklemeyi başlatır
+            else if (!string.IsNullOrEmpty(file.RejectedFor) &&
+                     string.Equals(file.RejectedFor, _runtime.CurrentUser.Email, StringComparison.OrdinalIgnoreCase) &&
+                     _tabs.SelectedTab != _tabNotes)
+                _tabs.SelectedTab = _tabNotes; // Size dönen dosya: notu hemen görün
         }
 
         private void GoBack()
@@ -344,10 +369,15 @@ namespace PdmBridge.Agent.UI
 
             if (reloadThumbnail)
                 _ = LoadThumbnailAsync(f);
+            if (reloadThumbnail)
+                _ = LoadPhysicalAsync(f);
 
             _tabVersions.Text = f.Version > 0 ? $"Sürümler ({f.Version})" : "Sürümler";
             if (_tabs.SelectedTab == _tabVersions)
                 _ = EnsureVersionsLoadedAsync();
+            UpdateNotesTabTitle();
+            if (_tabs.SelectedTab == _tabNotes)
+                _ = EnsureNotesLoadedAsync();
         }
 
         // ───────────────────────── Sürümler ─────────────────────────
@@ -379,6 +409,16 @@ namespace PdmBridge.Agent.UI
             };
             thumbCol.DefaultCellStyle.NullValue = null;
             thumbCol.DefaultCellStyle.Padding = new Padding(3);
+            // Git benzeri sürüm grafiği (en solda; çizimi VersionGraphPainter yapar).
+            grid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "Graph",
+                HeaderText = string.Empty,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 40,
+                Resizable = DataGridViewTriState.False,
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            });
             grid.Columns.Add(thumbCol);
             grid.Columns.Add("Ver", "Sürüm");
             grid.Columns.Add("Note", "Sürüm notu");
@@ -396,8 +436,8 @@ namespace PdmBridge.Agent.UI
             grid.Columns["Approval"]!.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
 
             grid.CellDoubleClick += async (_, e) => { if (e.RowIndex >= 0) await OpenSelectedVersionAsync(); };
-            grid.SelectionChanged += (_, __) =>
-                _btnOpenVersion.Enabled = grid.SelectedRows.Count == 1 && grid.SelectedRows[0].Tag is VersionRow v && v.HasArchive;
+            grid.SelectionChanged += (_, __) => UpdateVersionButtons();
+            SetupVersionGraphAndMenu(grid);
             grid.KeyDown += async (_, e) =>
             {
                 if (e.KeyCode == Keys.Enter)
@@ -460,19 +500,30 @@ namespace PdmBridge.Agent.UI
             if (request != _versionsRequest || IsDisposed)
                 return;
 
+            int laneCount = rows.Select(r => r.Graph?.LaneCount ?? 1).DefaultIfEmpty(1).Max();
+            _versionsGrid.Columns["Graph"]!.Width = VersionGraphPainter.ColumnWidth(laneCount, LogicalToDeviceUnits(16));
+
             foreach (var v in rows)
             {
                 bool affectsParent = _highlightAfterVersion > 0 && v.Version > _highlightAfterVersion;
+                var note = string.IsNullOrWhiteSpace(v.Note) ? "—" : v.Note;
+                var link = v.LinkText;
                 int idx = _versionsGrid.Rows.Add(
+                    string.Empty,
                     null,
                     $"v{v.Version} · Rev {v.Revision}" + (v.IsCurrent ? "\n(güncel)" : string.Empty),
-                    string.IsNullOrWhiteSpace(v.Note) ? "—" : v.Note,
+                    link.Length > 0 ? link + "\n" + note : note,
                     v.User,
                     v.LocalTime.ToString("dd.MM.yyyy\nHH:mm", CultureInfo.CurrentCulture),
                     v.ApprovalText ?? string.Empty);
                 var row = _versionsGrid.Rows[idx];
                 row.Tag = v;
                 row.Height = LogicalToDeviceUnits(78);
+                if (link.Length > 0)
+                {
+                    // Dal açıklaması uzun olabilir: satır sığmazsa uzasın.
+                    row.Height = Math.Max(row.Height, row.GetPreferredHeight(idx, DataGridViewAutoSizeRowMode.AllCells, true));
+                }
                 if (affectsParent)
                 {
                     row.DefaultCellStyle.BackColor = VaultExplorerForm.OutdatedBack;
@@ -482,6 +533,13 @@ namespace PdmBridge.Agent.UI
                 else if (v.ApprovalText != null)
                 {
                     row.DefaultCellStyle.BackColor = Color.FromArgb(228, 240, 255);
+                }
+                if (v.Graph != null && !v.Graph.IsMainLine)
+                {
+                    // Terk edilmiş dal: bugünkü sürümün atası değil.
+                    row.DefaultCellStyle.ForeColor = Color.FromArgb(130, 130, 130);
+                    row.Cells["Ver"].ToolTipText = "Bu sürüm bugünkü sürümün atası değil (terk edilmiş dal). " +
+                                                   "\"Bu sürümden devam et\" ile tekrar ana hatta alınabilir.";
                 }
                 if (!v.HasArchive)
                     row.Cells["Ver"].ToolTipText = "Bu sürümün Drive'da kopyası yok; açılamaz.";

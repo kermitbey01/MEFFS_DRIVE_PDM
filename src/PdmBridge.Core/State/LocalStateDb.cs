@@ -71,6 +71,22 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );";
                 cmd.ExecuteNonQuery();
+
+                // Sonradan eklenen sütunlar: eski veritabanlarına eklenir (veri kaybı yok).
+                using var info = conn.CreateCommand();
+                info.CommandText = "PRAGMA table_info(files);";
+                var columns = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var r = info.ExecuteReader())
+                {
+                    while (r.Read())
+                        columns.Add(r.GetString(1));
+                }
+                if (!columns.Contains("rejected_for"))
+                {
+                    using var alter = conn.CreateCommand();
+                    alter.CommandText = "ALTER TABLE files ADD COLUMN rejected_for TEXT NOT NULL DEFAULT '';";
+                    alter.ExecuteNonQuery();
+                }
             }
         }
 
@@ -88,12 +104,12 @@ INSERT INTO files (
     rel_path, file_id, base_revision_id, remote_revision_id, md5,
     local_mtime_ticks, size, lock_id, lock_owner_email, lock_owner_name,
     lock_machine, state, rev, ver, last_checkin_by, approved_by,
-    approved_at_utc, last_updated_utc, status
+    approved_at_utc, last_updated_utc, status, rejected_for
 ) VALUES (
     $rel_path, $file_id, $base_revision_id, $remote_revision_id, $md5,
     $local_mtime_ticks, $size, $lock_id, $lock_owner_email, $lock_owner_name,
     $lock_machine, $state, $rev, $ver, $last_checkin_by, $approved_by,
-    $approved_at_utc, $last_updated_utc, $status
+    $approved_at_utc, $last_updated_utc, $status, $rejected_for
 )
 ON CONFLICT(rel_path) DO UPDATE SET
     file_id = excluded.file_id,
@@ -113,7 +129,8 @@ ON CONFLICT(rel_path) DO UPDATE SET
     approved_by = excluded.approved_by,
     approved_at_utc = excluded.approved_at_utc,
     last_updated_utc = excluded.last_updated_utc,
-    status = excluded.status;";
+    status = excluded.status,
+    rejected_for = excluded.rejected_for;";
 
                 cmd.Parameters.AddWithValue("$rel_path", norm);
                 cmd.Parameters.AddWithValue("$file_id", file.FileId ?? string.Empty);
@@ -139,6 +156,7 @@ ON CONFLICT(rel_path) DO UPDATE SET
                     (file.LastUpdatedUtc == default ? DateTime.UtcNow : file.LastUpdatedUtc)
                         .ToString("O", CultureInfo.InvariantCulture));
                 cmd.Parameters.AddWithValue("$status", (int)file.Status);
+                cmd.Parameters.AddWithValue("$rejected_for", file.RejectedFor ?? string.Empty);
 
                 cmd.ExecuteNonQuery();
             }
@@ -277,7 +295,8 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value;";
                 ApprovedBy = r.GetString(r.GetOrdinal("approved_by")),
                 ApprovedAtUtc = approvedAt,
                 LastUpdatedUtc = updatedUtc,
-                Status = (LocalSyncStatus)r.GetInt32(r.GetOrdinal("status"))
+                Status = (LocalSyncStatus)r.GetInt32(r.GetOrdinal("status")),
+                RejectedFor = r.GetString(r.GetOrdinal("rejected_for"))
             };
         }
 

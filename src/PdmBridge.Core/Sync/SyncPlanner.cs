@@ -113,6 +113,7 @@ namespace PdmBridge.Core.Sync
                     LastCheckInBy = remote.LastCheckInBy,
                     ApprovedBy = remote.ApprovedBy,
                     ApprovedAtUtc = remote.ApprovedAtUtc,
+                    RejectedFor = remote.RejectedFor,
                     LastUpdatedUtc = remote.ModifiedTimeUtc
                 };
 

@@ -59,6 +59,10 @@ namespace PdmBridge.Agent.UI
                 }, null);
             };
 
+            // Çakışma: bilgisayardaki ile kasadaki farklı; hangisinin kasaya gideceği hemen sorulur.
+            _runtime.ConflictDetected += (_, rel) =>
+                _uiSyncContext.Post(__ => _ = ConflictPrompt.ShowAsync(null, _runtime, rel), null);
+
             _runtime.SyncCompleted += (_, sum) =>
             {
                 _uiSyncContext.Post(__ =>

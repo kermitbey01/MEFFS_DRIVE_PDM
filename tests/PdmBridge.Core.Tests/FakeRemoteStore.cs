@@ -252,7 +252,8 @@ namespace PdmBridge.Core.Tests
             string? checkInByEmail,
             string? approvedByEmail,
             DateTime? approvedAtUtc,
-            CancellationToken ct)
+            CancellationToken ct,
+            string? rejectedFor = null)
         {
             lock (_gate)
             {
@@ -268,6 +269,8 @@ namespace PdmBridge.Core.Tests
                     item.ApprovedBy = approvedByEmail;
                 if (approvedAtUtc.HasValue)
                     item.ApprovedAtUtc = approvedAtUtc;
+                if (rejectedFor != null)
+                    item.RejectedFor = rejectedFor;
                 item.ModifiedTimeUtc = DateTime.UtcNow;
 
                 return Task.FromResult(CloneItem(item));
@@ -487,7 +490,8 @@ namespace PdmBridge.Core.Tests
             Version = r.Version,
             LastCheckInBy = r.LastCheckInBy,
             ApprovedBy = r.ApprovedBy,
-            ApprovedAtUtc = r.ApprovedAtUtc
+            ApprovedAtUtc = r.ApprovedAtUtc,
+            RejectedFor = r.RejectedFor
         };
     }
 }

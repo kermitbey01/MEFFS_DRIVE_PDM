@@ -32,11 +32,17 @@ namespace PdmBridge.Agent
         private MaintenanceService? _maintenanceService;
         private StorageMonitor? _storageMonitor;
         private ReferenceIndex? _referenceIndex;
+        private BranchService? _branchService;
+        private ConflictService? _conflictService;
         private readonly PipeServer _pipeServer;
         private UserIdentity _currentUser;
 
         public event EventHandler<SyncSummary>? SyncCompleted;
         public event EventHandler<string>? NotificationRaised;
+
+        /// <summary>Kasa Gezgini'nin sağ altındaki sarı bildirimler (kullanıcı kapatana kadar kalır).</summary>
+        public PdmBridge.Core.Notifications.NotificationCenter Notifications { get; } =
+            new PdmBridge.Core.Notifications.NotificationCenter(Path.Combine(ClientSettings.DefaultAppDataFolder, "notifications.json"));
         public event EventHandler<string>? ShowHistoryRequested;
         public event EventHandler? ShowExplorerRequested;
 
@@ -56,6 +62,14 @@ namespace PdmBridge.Agent
         public StorageMonitor? StorageMonitor => _storageMonitor;
         /// <summary>Montaj ↔ parça kullanım dizini ("Bu montajda kullanılanlar" / "Kullanıldığı montajlar").</summary>
         public ReferenceIndex? ReferenceIndex => _referenceIndex;
+        /// <summary>Geçmiş sürümden devam etme ve sürümden yeni dosya oluşturma.</summary>
+        public BranchService? BranchService => _branchService;
+
+        /// <summary>Karar bekleyen çakışmalar (bilgisayardaki mi, kasadaki mi).</summary>
+        public ConflictService? Conflicts => _conflictService;
+
+        /// <summary>Yeni çakışma: kullanıcıya sorulmalı (göreli yol). Arka plan thread'inden gelir.</summary>
+        public event EventHandler<string>? ConflictDetected;
         public bool IsConnected => _remote != null && (_syncEngine == null || !_syncEngine.IsOffline);
 
         public AgentRuntime(ClientSettings settings)
@@ -173,6 +187,17 @@ namespace PdmBridge.Agent
                     Path.GetDirectoryName(ClientSettings.DefaultStateDbPath) ?? string.Empty,
                     $"refs-cache-{SafeFileToken(_clientSettings.VaultRootFolderId)}.json"));
             _checkInService.ReferenceManifestSaved += (_, m) => _referenceIndex?.Upsert(m);
+            _branchService = new BranchService(
+                _remote, _db, _versionArchive, _checkInService, _lockService,
+                _clientSettings.LocalVaultPath, () => _currentUser, () => _vaultConfig);
+            _conflictService = new ConflictService(_remote, _db, _checkInService, _lockService,
+                _clientSettings.LocalVaultPath, () => _currentUser);
+            _conflictService.ConflictDetected += (_, rel) =>
+            {
+                Notifications.Add(PdmBridge.Core.Notifications.NotificationKind.Conflict, "⚠ Çakışma: karar bekliyor",
+                    $"{Path.GetFileName(rel)} bilgisayarda ve kasada farklı. Hangisinin kasaya gideceğini seçmek için tıklayın.", rel);
+                ConflictDetected?.Invoke(this, rel);
+            };
             _vaultSetup = new VaultSetup(_remote);
             _backupService = new VaultBackupService(_remote);
             _maintenanceService = new MaintenanceService(_remote, _db);
@@ -192,11 +217,25 @@ namespace PdmBridge.Agent
                 _vaultConfig = _syncEngine.Config;
                 _checkInService?.UpdateConfiguration(_vaultConfig, _currentUser);
                 _workflowEngine?.UpdateConfiguration(_vaultConfig, _currentUser);
+                if (!sum.IsOffline)
+                    ProcessNotifications();
                 SyncCompleted?.Invoke(this, sum);
                 if (!sum.IsOffline)
                     _ = RefreshReferenceIndexSafeAsync();
             };
-            _syncEngine.NotificationRaised += (s, msg) => NotificationRaised?.Invoke(this, msg);
+            // Çakışmada senkron dosyaya dokunmaz; kullanıcıya "hangisi kasaya gitsin" diye sorulur.
+            _syncEngine.ConflictHandler = (rel, reason) => _conflictService?.Register(rel, reason) ?? false;
+            _syncEngine.IsConflictPending = rel => _conflictService?.IsPending(rel) ?? false;
+            _syncEngine.NotificationRaised += (s, msg) =>
+            {
+                NotificationRaised?.Invoke(this, msg);
+                // Önemli olanlar sarı bildirim olarak da kalsın (her indirme bildirimi değil).
+                if (msg.StartsWith("Çakışma korundu", StringComparison.OrdinalIgnoreCase))
+                    Notifications.Add(PdmBridge.Core.Notifications.NotificationKind.Conflict, "⚠ Değişiklik kenara alındı",
+                        msg + " Check-out edilmeden değiştirilen dosya Drive'daki sürümle değiştirildi; sizin haliniz bu kopyada.");
+                else if (msg.Contains("GÜVENLİK") || msg.Contains("vault.json"))
+                    Notifications.Add(PdmBridge.Core.Notifications.NotificationKind.Warning, "⚠ Ayar uyarısı", msg);
+            };
 
             _syncEngine.StartBackgroundLoop();
             return true;
@@ -207,6 +246,77 @@ namespace PdmBridge.Agent
         /// en son resimler. Ana montaj check-in'de alt dosyaların o anki sürümünü kaydeder; alt montaj ondan sonra yüklenirse
         /// ana montaj daha check-in biter bitmez "güncellenmeli" görünürdü.
         /// </summary>
+        /// <summary>Senkron sonrası: başkalarının yaptığı değişikliklerden bildirim (check-out, onay, red, onay bekleyen…).</summary>
+        private void ProcessNotifications()
+        {
+            try
+            {
+                var roles = new RoleResolver(_vaultConfig);
+                var me = _currentUser.Email;
+                Notifications.ProcessSync(_db.GetAllFiles(), me, f => roles.GetRoleForPath(me, f.RelativePath) != UserRole.Designer);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Bildirimler hesaplanamadı.", ex);
+            }
+        }
+
+        /// <summary>Kendi işleminizden sonra o dosyalardan bildirim gelmesin.</summary>
+        private void RebaselineNotifications(IEnumerable<string>? paths)
+        {
+            try
+            {
+                var touched = (paths ?? Enumerable.Empty<string>())
+                    .Select(ToRelativePath)
+                    .Where(r => !string.IsNullOrEmpty(r))
+                    .Select(r => _db.GetByRelativePath(r!))
+                    .Where(v => v != null)
+                    .Cast<VaultFile>()
+                    .ToList();
+                if (touched.Count > 0)
+                    Notifications.Rebaseline(touched);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn("Bildirim temel durumu güncellenemedi.", ex);
+            }
+        }
+
+        /// <summary>
+        /// Toplu onay katmanları: bir dosya, seçimdeki bağımlılıklarının hepsinden sonraki katmandadır (parçalar 1., onları
+        /// kullanan montajlar 2. …). Aynı katmandakiler birbirine bağlı değildir, paralel onaylanabilir.
+        /// </summary>
+        private List<List<string>> DependencyTiers(IReadOnlyList<string> rels)
+        {
+            var set = new HashSet<string>(rels, StringComparer.OrdinalIgnoreCase);
+            var depsInBatch = rels.ToDictionary(r => r, r =>
+            {
+                var vf = _db.GetByRelativePath(r);
+                if (vf == null || string.IsNullOrEmpty(vf.FileId) || _referenceIndex == null)
+                    return new List<string>();
+                return _referenceIndex.GetChildren(vf.FileId)
+                    .Select(d => (!string.IsNullOrEmpty(d.FileId) ? _db.GetByFileId(d.FileId)?.RelativePath : null) ?? d.RelativePath)
+                    .Where(p => !string.IsNullOrEmpty(p) && set.Contains(p) && !string.Equals(p, r, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }, StringComparer.OrdinalIgnoreCase);
+
+            var tierOf = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            int Tier(string r, HashSet<string> visiting)
+            {
+                if (tierOf.TryGetValue(r, out var t))
+                    return t;
+                if (!visiting.Add(r))
+                    return 0; // döngü: güvenli taraf
+                t = 1 + depsInBatch[r].Select(d => Tier(d, visiting)).DefaultIfEmpty(0).Max();
+                visiting.Remove(r);
+                tierOf[r] = t;
+                return t;
+            }
+            foreach (var r in rels)
+                Tier(r, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            return rels.GroupBy(r => tierOf[r]).OrderBy(g => g.Key).Select(g => g.ToList()).ToList();
+        }
+
         private IEnumerable<string> OrderForCheckIn(IEnumerable<string> paths, Dictionary<string, List<string>> refsByFile)
         {
             int KindRank(string p)
@@ -313,6 +423,7 @@ namespace PdmBridge.Agent
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var resp = await HandleIpcRequestCoreAsync(req, ct).ConfigureAwait(false);
             PdmLog.Info($"İşlem {req.Command} ({req.FilePaths?.Count ?? 0} dosya): {sw.ElapsedMilliseconds} ms, başarılı={resp.Success}.");
+            RebaselineNotifications(req.FilePaths);
             return resp;
         }
 
@@ -481,9 +592,16 @@ namespace PdmBridge.Agent
                         }
                         try
                         {
-                            var res = await _checkInService.CheckInAsync(rel!, req.Comment, refRels, ct, qtyRels).ConfigureAwait(false);
+                            // Parçanın SOLIDWORKS'ten okunan malzeme/kütle/ölçüleri bu sürümün geçmiş kaydına yazılır.
+                            var physical = req.PhysicalPropertiesByFile?
+                                .FirstOrDefault(kv => string.Equals(kv.Key, rawPath, StringComparison.OrdinalIgnoreCase)).Value;
+                            var res = await _checkInService.CheckInAsync(rel!, req.Comment, refRels, ct, qtyRels,
+                                physical != null ? new CheckInHistoryExtras { Physical = physical } : null).ConfigureAwait(false);
                             if (!res.IsSuccess) allOk = false;
                             messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                            // Drive'daki sürüm siz çalışırken değişmiş: hangisinin kasaya gideceği sorulur.
+                            if (res.Outcome == CheckInOutcome.RevisionConflict)
+                                _conflictService?.Register(rel!, "Siz çalışırken Drive'daki sürüm değişmiş.");
                         }
                         catch (Exception ex) when (!(ex is OperationCanceledException))
                         {
@@ -556,19 +674,99 @@ namespace PdmBridge.Agent
                         .Select(ToRelativePath)
                         .Where(r => !string.IsNullOrEmpty(r))
                         .Cast<string>()
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
                         .ToList();
 
-                    foreach (var rel in batchRels)
+                    // Dosyalar paralel işlenir (her geçiş ~10 Drive isteği; sırayla dosya başına saniyeler sürüyordu).
+                    // Onayda bağımlılık katmanları sırayla: önce parçalar, sonra onları kullanan montajlar… Bir katmanda
+                    // onaylanamayan dosya "birlikte onaylanıyor" sayılmaz; yoksa üst montaj onaysız parçayla onaylanırdı.
+                    var tiers = req.TransitionAction == WorkflowAction.Approve
+                        ? DependencyTiers(batchRels)
+                        : new List<List<string>> { batchRels };
+                    var failed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var results = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    using (var throttle = new SemaphoreSlim(4, 4))
                     {
-                        var res = await _workflowEngine.ExecuteTransitionAsync(
-                            rel,
-                            req.TransitionAction,
-                            req.Comment,
-                            batchRels,
-                            ct).ConfigureAwait(false);
+                        foreach (var tier in tiers)
+                        {
+                            var batchNow = batchRels.Where(r => !failed.Contains(r)).ToList();
+                            await Task.WhenAll(tier.Select(async rel =>
+                            {
+                                await throttle.WaitAsync(ct).ConfigureAwait(false);
+                                try
+                                {
+                                    TransitionResult res;
+                                    try
+                                    {
+                                        res = await _workflowEngine.ExecuteTransitionAsync(
+                                            rel, req.TransitionAction, req.Comment, batchNow, ct).ConfigureAwait(false);
+                                    }
+                                    catch (Exception ex) when (!(ex is OperationCanceledException))
+                                    {
+                                        PdmLog.Error($"Durum geçişi başarısız: {rel}", ex);
+                                        res = new TransitionResult { Outcome = TransitionOutcome.NotFound, Message = ex.Message };
+                                    }
+                                    if (!res.IsSuccess)
+                                    {
+                                        lock (failed)
+                                            failed.Add(rel);
+                                    }
+                                    results[rel] = res.Message;
+                                }
+                                finally
+                                {
+                                    throttle.Release();
+                                }
+                            })).ConfigureAwait(false);
+                        }
+                    }
+                    allOk = failed.Count == 0;
+                    if (req.TransitionAction == WorkflowAction.SubmitForReview)
+                    {
+                        // Kontrole gönderdikleriniz onaylanınca bildirim gelsin.
+                        Notifications.RememberSubmitted(batchRels.Where(r => !failed.Contains(r))
+                            .Select(r => _db.GetByRelativePath(r)?.FileId ?? string.Empty));
+                    }
+                    foreach (var rel in batchRels)
+                        messages.Add($"{Path.GetFileName(rel)}: {(results.TryGetValue(rel, out var m) ? m : "işlenmedi")}");
 
-                        if (!res.IsSuccess) allOk = false;
-                        messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                    // Kontrolden çıkan dosyayı kullanan, kontrolde bekleyen montajlar otomatik reddedilir (o dosya onaylanmadan
+                    // zaten onaylanamazlar); tasarımcıya ne yapacağını söyleyen not düşülür.
+                    if ((req.TransitionAction == WorkflowAction.Reject || req.TransitionAction == WorkflowAction.StartNewRevision ||
+                         req.TransitionAction == WorkflowAction.MarkObsolete) && _referenceIndex != null)
+                    {
+                        var autoRejected = new List<string>();
+                        var inBatch = new HashSet<string>(batchRels, StringComparer.OrdinalIgnoreCase);
+                        foreach (var rel in batchRels.Where(r => !failed.Contains(r)))
+                        {
+                            var vf = _db.GetByRelativePath(rel);
+                            if (vf == null || string.IsNullOrEmpty(vf.FileId))
+                                continue;
+                            var parents = _referenceIndex.GetParents(vf.FileId, rel)
+                                .Select(p => (!string.IsNullOrEmpty(p.FileId) ? _db.GetByFileId(p.FileId)?.RelativePath : null) ?? p.RelativePath)
+                                .Where(p => !string.IsNullOrEmpty(p) && !inBatch.Contains(p))
+                                .ToList();
+                            if (parents.Count == 0)
+                                continue;
+                            try
+                            {
+                                foreach (var r in await _workflowEngine.AutoRejectParentsAsync(rel, req.TransitionAction, parents, ct).ConfigureAwait(false))
+                                {
+                                    if (r.IsSuccess && r.UpdatedFile != null)
+                                        autoRejected.Add(Path.GetFileName(r.UpdatedFile.RelativePath));
+                                }
+                            }
+                            catch (Exception ex) when (!(ex is OperationCanceledException))
+                            {
+                                PdmLog.Error($"Otomatik red başarısız ({rel} kullanan montajlar).", ex);
+                                messages.Add($"⚠ {Path.GetFileName(rel)} kullanan montajlar otomatik reddedilemedi: {ex.Message}");
+                            }
+                        }
+                        if (autoRejected.Count > 0)
+                        {
+                            messages.Add($"↩ Otomatik reddedilen montajlar ({autoRejected.Count}): {string.Join(", ", autoRejected.Distinct())}. " +
+                                         "Alt dosyaları onaylanmadan onaylanamazlardı; tasarımcıya not düşüldü.");
+                        }
                     }
                     PopulateFileStatuses(req.FilePaths, resp);
                     resp.Success = allOk;

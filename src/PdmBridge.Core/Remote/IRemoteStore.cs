@@ -64,7 +64,8 @@ namespace PdmBridge.Core.Remote
             string? checkInByEmail,
             string? approvedByEmail,
             DateTime? approvedAtUtc,
-            CancellationToken ct);
+            CancellationToken ct,
+            string? rejectedFor = null);
 
         Task<IReadOnlyList<LockRecord>> ListLocksAsync(string fileId, CancellationToken ct);
         Task<IReadOnlyList<LockRecord>> ListAllLocksAsync(CancellationToken ct);

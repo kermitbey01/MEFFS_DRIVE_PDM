@@ -32,6 +32,19 @@ namespace PdmBridge.Core.Vault
         public bool IsSuccess => Outcome == CheckInOutcome.Success || Outcome == CheckInOutcome.NoChanges;
     }
 
+    /// <summary>Check-in geçmiş kaydına eklenecek dallanma bilgileri (bkz. <see cref="HistoryEntry.BasedOnVersion"/>).</summary>
+    public sealed class CheckInHistoryExtras
+    {
+        public int BasedOnVersion { get; set; }
+        public string BranchLabel { get; set; } = string.Empty;
+        public string RelatedFileId { get; set; } = string.Empty;
+        public string RelatedPath { get; set; } = string.Empty;
+        public int RelatedVersion { get; set; }
+        public string RelatedKind { get; set; } = string.Empty;
+        public DateTime? RelatedVersionTimeUtc { get; set; }
+        public PartPhysicalProperties? Physical { get; set; }
+    }
+
     public sealed class CheckInService
     {
         /// <summary>Bir montajın referans listesi Drive'a yazıldıktan sonra tetiklenir (yerel referans dizini için).</summary>
@@ -76,7 +89,8 @@ namespace PdmBridge.Core.Vault
         /// geçmişe kilidin değişiklik olmadan bırakıldığı yazılır (Undo Check-out ile aynı olay türü).
         /// </summary>
         private async Task<CheckInResult> ReleaseUnchangedAsync(
-            VaultFile vf, LockRecord myLock, RemoteItem remoteItem, string fullLocalPath, string localMd5, CancellationToken ct)
+            VaultFile vf, LockRecord myLock, RemoteItem remoteItem, string fullLocalPath, string localMd5, CancellationToken ct,
+            PartPhysicalProperties? physical = null)
         {
             await _remote.DeleteLockAsync(myLock.LockId, ct).ConfigureAwait(false);
             SyncEngine.SetFileReadOnly(fullLocalPath, true);
@@ -105,7 +119,9 @@ namespace PdmBridge.Core.Vault
                 ToState = vf.State,
                 UserEmail = _identity.Email,
                 UserDisplayName = _identity.EffectiveName,
-                Comment = "Check-in: dosya değişmemişti, yeni sürüm oluşturulmadı; kilit bırakıldı."
+                Comment = "Check-in: dosya değişmemişti, yeni sürüm oluşturulmadı; kilit bırakıldı.",
+                // Sürüm aynı kalsa da SOLIDWORKS'ün okuduğu malzeme/ağırlık bu sürüme işlenir (Detaylar gösterir).
+                Physical = physical
             }, ct).ConfigureAwait(false);
 
             return new CheckInResult
@@ -121,7 +137,8 @@ namespace PdmBridge.Core.Vault
             string comment,
             IReadOnlyList<string>? referencedRelativePaths,
             CancellationToken ct,
-            IReadOnlyDictionary<string, int>? referenceQuantities = null)
+            IReadOnlyDictionary<string, int>? referenceQuantities = null,
+            CheckInHistoryExtras? extras = null)
         {
             var norm = VaultPathResolver.Normalize(relativePath);
             var fullLocalPath = Path.Combine(_localVaultRoot, norm.Replace('/', Path.DirectorySeparatorChar));
@@ -201,7 +218,7 @@ namespace PdmBridge.Core.Vault
                     {
                         var localMd5 = SyncEngine.ComputeFileMd5(fullLocalPath);
                         if (string.Equals(localMd5, remoteItem.Md5Checksum, StringComparison.OrdinalIgnoreCase))
-                            return await ReleaseUnchangedAsync(vf, myLock!, remoteItem, fullLocalPath, localMd5, ct).ConfigureAwait(false);
+                            return await ReleaseUnchangedAsync(vf, myLock!, remoteItem, fullLocalPath, localMd5, ct, extras?.Physical).ConfigureAwait(false);
                     }
                 }
             }
@@ -314,7 +331,15 @@ namespace PdmBridge.Core.Vault
                 Comment = string.IsNullOrWhiteSpace(comment) ? $"v{nextVersion} check-in" : comment,
                 DriveRevisionId = uploadedWorking.HeadRevisionId,
                 VersionArchiveFileId = archiveCopy.ArchiveFileId,
-                VersionArchivePath = archiveCopy.ArchiveRelativePath
+                VersionArchivePath = archiveCopy.ArchiveRelativePath,
+                BasedOnVersion = extras?.BasedOnVersion ?? 0,
+                BranchLabel = extras?.BranchLabel ?? string.Empty,
+                RelatedFileId = extras?.RelatedFileId ?? string.Empty,
+                RelatedPath = extras?.RelatedPath ?? string.Empty,
+                RelatedVersion = extras?.RelatedVersion ?? 0,
+                RelatedKind = extras?.RelatedKind ?? string.Empty,
+                RelatedVersionTimeUtc = extras?.RelatedVersionTimeUtc,
+                Physical = extras?.Physical
             }, ct).ConfigureAwait(false);
 
             // Release any locks held on this file
@@ -349,6 +374,7 @@ namespace PdmBridge.Core.Vault
                 LastCheckInBy = _identity.Email,
                 ApprovedBy = vf?.ApprovedBy ?? string.Empty,
                 ApprovedAtUtc = vf?.ApprovedAtUtc,
+                RejectedFor = vf?.RejectedFor ?? string.Empty, // uyarı, dosya tekrar kontrole gönderilene kadar kalır
                 LastUpdatedUtc = DateTime.UtcNow,
                 Status = LocalSyncStatus.Synced
             };

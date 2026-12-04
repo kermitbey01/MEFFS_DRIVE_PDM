@@ -116,6 +116,8 @@ namespace PdmBridge.Core.Models
         public string LastCheckInBy { get; set; } = string.Empty;
         public string ApprovedBy { get; set; } = string.Empty;
         public DateTime? ApprovedAtUtc { get; set; }
+        /// <summary>Bkz. <see cref="VaultFile.RejectedFor"/> (Drive appProperties: pdmRejectedFor).</summary>
+        public string RejectedFor { get; set; } = string.Empty;
     }
 
     public sealed class RemoteRevision
@@ -174,6 +176,12 @@ namespace PdmBridge.Core.Models
 
         public LocalSyncStatus Status { get; set; } = LocalSyncStatus.Synced;
 
+        /// <summary>
+        /// Kontrolden reddedildiyse (elle ya da alt parçası yüzünden otomatik) kontrole gönderen kişinin e-postası; onun
+        /// Gezgin'inde satırda uyarı çıkar. Dosya tekrar kontrole gönderilince temizlenir. Boş: reddedilmiş değil.
+        /// </summary>
+        public string RejectedFor { get; set; } = string.Empty;
+
         public bool IsLocked => !string.IsNullOrWhiteSpace(LockOwnerEmail);
 
         public bool IsLockedBy(string email) =>
@@ -199,6 +207,45 @@ namespace PdmBridge.Core.Models
         public string DriveRevisionId { get; set; } = string.Empty;
         public string VersionArchiveFileId { get; set; } = string.Empty;
         public string VersionArchivePath { get; set; } = string.Empty;
+
+        // ── Dallanma (sürüm grafiği) ── Eski kayıtlarda yoklar; boş/0 = normal (bir önceki sürümün devamı).
+
+        /// <summary>CheckIn: bu sürüm hangi sürümden türedi ("v3'ten devam et" ile v8 → 3). 0: bir önceki sürüm.</summary>
+        public int BasedOnVersion { get; set; }
+
+        /// <summary>CheckIn: bu sürümle başlayan dalın adı (isteğe bağlı, ör. "hafif gövde").</summary>
+        public string BranchLabel { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Başka bir dosyayla bağlantı. Yeni dosyanın ilk CheckIn'inde: türetildiği kaynak dosya/sürüm.
+        /// Kaynak dosyanın "Fork" olayında: oluşturulan yeni dosya (RelatedVersion = 1).
+        /// </summary>
+        public string RelatedFileId { get; set; } = string.Empty;
+        public string RelatedPath { get; set; } = string.Empty;
+        public int RelatedVersion { get; set; }
+
+        /// <summary>
+        /// Bağlantının türü. Boş: dosya türetme (yukarıdaki gibi). <see cref="RelatedKindAssemblyBranch"/>: bu parça sürümü,
+        /// Related* montajının RelatedVersion sürümünden "devam et" yapılırken (parçalar da o tarihteki sürümüne dönsün) oluştu.
+        /// </summary>
+        public string RelatedKind { get; set; } = string.Empty;
+
+        /// <summary>Related* sürümünün check-in zamanı (gösterim için; eski kayıtlarda yok).</summary>
+        public DateTime? RelatedVersionTimeUtc { get; set; }
+
+        public const string RelatedKindAssemblyBranch = "AssemblyBranch";
+
+        /// <summary>StateTransition: yöneticinin normal onay akışı dışındaki geçişi (ör. kontrolsüz doğrudan onay).</summary>
+        public bool RuleOverride { get; set; }
+
+        /// <summary>
+        /// StateTransition: alt parçası reddedildiği / yeniden düzenlemeye açıldığı / iptal edildiği için otomatik red.
+        /// RelatedPath o alt parçadır.
+        /// </summary>
+        public bool AutoRejected { get; set; }
+
+        /// <summary>CheckIn (parça, SOLIDWORKS görev panelinden): malzeme, kütle ve ölçüler. Yoksa null.</summary>
+        public PartPhysicalProperties? Physical { get; set; }
     }
 
     public sealed class FileReferenceRecord
