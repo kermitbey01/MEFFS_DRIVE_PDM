@@ -37,6 +37,31 @@ namespace PdmBridge.Core.Tests
             new ImportSourceFile { SourcePath = path, ParentPaths = parents.ToList() };
 
         [Fact]
+        public void Drawing_whose_part_is_already_in_vault_goes_to_the_subteams_Drawings_folder()
+        {
+            const string top = @"D:\Masaustu\pim.SLDDRW";
+            const string part = @"C:\Vault\MEF27\Chassis\Parts\pim.SLDPRT";
+            var ctx = new VaultImportContext
+            {
+                LocalVaultRoot = Root,
+                FolderOptions = new[] { "MEF27", "MEF27/Chassis", "MEF27/Chassis/Parts", "MEF27/Chassis/Drawings" },
+                ExistingFiles = new List<string> { "MEF27/Chassis/Parts/pim.SLDPRT" },
+                ComputeHash = p => "hash:" + p,
+                FileExists = p => false
+            };
+
+            var plan = VaultImportPlanner.BuildPlan(top, new[] { Src(part, top) }, ctx);
+
+            var drawing = plan.Find(top)!;
+            Assert.Equal(ImportFileKind.Drawing, drawing.Kind);
+            Assert.Equal(ImportAction.CopyToVault, drawing.Action);
+            Assert.True(drawing.TargetFolder == "MEF27/Chassis/Drawings",
+                $"klasör='{drawing.TargetFolder}' neden='{drawing.SuggestionReason}' parça={plan.Find(part)!.Action}/{plan.Find(part)!.FinalRelativePath} çocuklar={plan.ChildrenOf(drawing).Count()}");
+            Assert.Equal(ImportAction.KeepInPlace, plan.Find(part)!.Action);
+            Assert.Equal(new[] { top }, plan.CheckInOrder().Select(i => i.SourcePath)); // yalnızca resim yüklenir
+        }
+
+        [Fact]
         public void Parts_follow_assembly_folder_and_folder_name_match_wins()
         {
             const string top = @"D:\Random\Car.SLDASM";

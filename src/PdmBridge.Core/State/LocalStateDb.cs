@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS meta (
                     alter.CommandText = "ALTER TABLE files ADD COLUMN rejected_for TEXT NOT NULL DEFAULT '';";
                     alter.ExecuteNonQuery();
                 }
+                if (!columns.Contains("description"))
+                {
+                    using var alter = conn.CreateCommand();
+                    alter.CommandText = "ALTER TABLE files ADD COLUMN description TEXT NOT NULL DEFAULT '';";
+                    alter.ExecuteNonQuery();
+                }
             }
         }
 
@@ -104,12 +110,12 @@ INSERT INTO files (
     rel_path, file_id, base_revision_id, remote_revision_id, md5,
     local_mtime_ticks, size, lock_id, lock_owner_email, lock_owner_name,
     lock_machine, state, rev, ver, last_checkin_by, approved_by,
-    approved_at_utc, last_updated_utc, status, rejected_for
+    approved_at_utc, last_updated_utc, status, rejected_for, description
 ) VALUES (
     $rel_path, $file_id, $base_revision_id, $remote_revision_id, $md5,
     $local_mtime_ticks, $size, $lock_id, $lock_owner_email, $lock_owner_name,
     $lock_machine, $state, $rev, $ver, $last_checkin_by, $approved_by,
-    $approved_at_utc, $last_updated_utc, $status, $rejected_for
+    $approved_at_utc, $last_updated_utc, $status, $rejected_for, $description
 )
 ON CONFLICT(rel_path) DO UPDATE SET
     file_id = excluded.file_id,
@@ -130,7 +136,8 @@ ON CONFLICT(rel_path) DO UPDATE SET
     approved_at_utc = excluded.approved_at_utc,
     last_updated_utc = excluded.last_updated_utc,
     status = excluded.status,
-    rejected_for = excluded.rejected_for;";
+    rejected_for = excluded.rejected_for,
+    description = excluded.description;";
 
                 cmd.Parameters.AddWithValue("$rel_path", norm);
                 cmd.Parameters.AddWithValue("$file_id", file.FileId ?? string.Empty);
@@ -157,6 +164,7 @@ ON CONFLICT(rel_path) DO UPDATE SET
                         .ToString("O", CultureInfo.InvariantCulture));
                 cmd.Parameters.AddWithValue("$status", (int)file.Status);
                 cmd.Parameters.AddWithValue("$rejected_for", file.RejectedFor ?? string.Empty);
+                cmd.Parameters.AddWithValue("$description", file.Description ?? string.Empty);
 
                 cmd.ExecuteNonQuery();
             }
@@ -296,7 +304,8 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value;";
                 ApprovedAtUtc = approvedAt,
                 LastUpdatedUtc = updatedUtc,
                 Status = (LocalSyncStatus)r.GetInt32(r.GetOrdinal("status")),
-                RejectedFor = r.GetString(r.GetOrdinal("rejected_for"))
+                RejectedFor = r.GetString(r.GetOrdinal("rejected_for")),
+                Description = r.GetString(r.GetOrdinal("description"))
             };
         }
 

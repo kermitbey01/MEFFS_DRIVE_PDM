@@ -375,6 +375,7 @@ namespace PdmBridge.Core.Vault
                 ApprovedBy = vf?.ApprovedBy ?? string.Empty,
                 ApprovedAtUtc = vf?.ApprovedAtUtc,
                 RejectedFor = vf?.RejectedFor ?? string.Empty, // uyarı, dosya tekrar kontrole gönderilene kadar kalır
+                Description = string.IsNullOrEmpty(uploadedWorking.Description) ? vf?.Description ?? string.Empty : uploadedWorking.Description,
                 LastUpdatedUtc = DateTime.UtcNow,
                 Status = LocalSyncStatus.Synced
             };

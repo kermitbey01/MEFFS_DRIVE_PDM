@@ -15,9 +15,42 @@
     <ProjectReference Include="..\PdmBridge.Ipc\PdmBridge.Ipc.csproj" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <!-- Üretim paketinde teknik resimleri vektör PDF'e çevirmek için SOLIDWORKS API'si (eklentideki ile aynı yer). -->
+    <SolidWorksApiRedist Condition="'$(SolidWorksApiRedist)' == ''">C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist</SolidWorksApiRedist>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Türler Agent'a gömülür (EmbedInteropTypes): SOLIDWORKS DLL'i dağıtılmaz; SOLIDWORKS yoksa resimler eskisi gibi
+         önizleme görüntüsüyle eklenir. -->
+    <Reference Include="SolidWorks.Interop.sldworks">
+      <HintPath>$(SolidWorksApiRedist)\SolidWorks.Interop.sldworks.dll</HintPath>
+      <EmbedInteropTypes>true</EmbedInteropTypes>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="SolidWorks.Interop.swconst">
+      <HintPath>$(SolidWorksApiRedist)\SolidWorks.Interop.swconst.dll</HintPath>
+      <EmbedInteropTypes>true</EmbedInteropTypes>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
   <ItemGroup>
     <!-- Agent ve SOLIDWORKS eklentisinin ortak ipucu sistemi -->
     <Compile Include="..\Shared\HoverTips.cs" Link="UI\HoverTips.cs" />
+    <Compile Include="..\Shared\PartNamingDialog.cs" Link="UI\PartNamingDialog.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Brief PDF'i (üretim paketi). 6.2.4 son MIT lisanslı sürüm: sonraki sürümler AGPL-3.0 / ticari lisans ve lisans
+         anahtarı istiyor. GÜNCELLEMEYİN (NuGet güncelleme önerse bile). -->
+    <PackageReference Include="PDFsharp" Version="[6.2.4]" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Açık kaynak bileşen lisansları: kurulum klasörüne kopyalanır (Apache-2.0 / MIT bunu şart koşar). -->
+    <!-- Takım logosu (brief PDF'inin köşesi); kaynağı BRText.png, 700 px genişliğe küçültülmüş kopya. -->
+    <EmbeddedResource Include="Resources\team-logo.png" LogicalName="PdmBridge.Agent.team-logo.png" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

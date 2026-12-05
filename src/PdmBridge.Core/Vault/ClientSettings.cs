@@ -34,6 +34,9 @@ namespace PdmBridge.Core.Vault
         public bool StartWithWindows { get; set; } = true;
         public bool RegisterExplorerMenu { get; set; } = true;
 
+        /// <summary>Kasa Gezgini'nde teknik resimler (.SLDDRW) listelensin mi (sol paneldeki kutucuk).</summary>
+        public bool ShowDrawingsInExplorer { get; set; } = true;
+
         public static string DefaultAppDataFolder =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PdmBridge");
 

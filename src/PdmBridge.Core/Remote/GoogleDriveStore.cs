@@ -23,7 +23,7 @@ namespace PdmBridge.Core.Remote
     {
         private const string FolderMimeType = "application/vnd.google-apps.folder";
         private const string DefaultFileFields =
-            "id,name,parents,mimeType,trashed,md5Checksum,size,modifiedTime,headRevisionId,appProperties";
+            "id,name,parents,mimeType,trashed,md5Checksum,size,modifiedTime,headRevisionId,appProperties,description";
         private const string LockFileFields = "id,name,parents,createdTime,appProperties";
         private const int MaxPageSize = 1000;
         private const int HistoryDownloadParallelism = 6;
@@ -124,6 +124,11 @@ namespace PdmBridge.Core.Remote
         private readonly ConcurrentDictionary<string, string> _systemFolderIds =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        // EnsureFolderByPathAsync'in bulduğu/oluşturduğu klasörler (yol → ID). Klasör yapısı kurulurken aynı ata klasörler
+        // (MEF27, MEF27/10_CH_Chassis...) her alt klasör için tekrar sorgulanmasın diye. Klasör silinince temizlenir.
+        private readonly ConcurrentDictionary<string, string> _ensuredFolderIds =
+            new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         // Olay dosyaları değişmez (immutable); bir kez indirilen geçmiş kaydı tekrar indirilmez.
         private readonly ConcurrentDictionary<string, HistoryEntry> _historyEventCache =
             new ConcurrentDictionary<string, HistoryEntry>(StringComparer.Ordinal);
@@ -200,9 +205,17 @@ namespace PdmBridge.Core.Remote
 
             var segments = norm.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
             var currentParentId = _vaultRootFolderId;
+            var currentPath = string.Empty;
 
             foreach (var seg in segments)
             {
+                currentPath = currentPath.Length == 0 ? seg : currentPath + "/" + seg;
+                if (_ensuredFolderIds.TryGetValue(currentPath, out var knownId))
+                {
+                    currentParentId = knownId;
+                    continue;
+                }
+
                 var existing = await FindChildAsync(currentParentId, seg, onlyFolder: true, ct).ConfigureAwait(false);
                 if (existing != null)
                 {
@@ -222,6 +235,7 @@ namespace PdmBridge.Core.Remote
                     var created = await ExecuteWithRetryAsync(() => createReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
                     currentParentId = created.Id;
                 }
+                _ensuredFolderIds[currentPath] = currentParentId;
             }
 
             return currentParentId;
@@ -649,6 +663,15 @@ namespace PdmBridge.Core.Remote
             return MapToRemoteItem(updated, updated.Name);
         }
 
+        public async Task<RemoteItem> UpdateDescriptionAsync(string fileId, string description, CancellationToken ct)
+        {
+            var req = _service.Files.Update(new DriveFile { Description = description ?? string.Empty }, fileId);
+            req.SupportsAllDrives = true;
+            req.Fields = DefaultFileFields;
+            var updated = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            return MapToRemoteItem(updated, updated.Name);
+        }
+
         // Contributor rolü dosya silemediği için bırakılan kilitler pdmLockActive=false olarak kalır.
         // Bu yüzden filtre sunucu tarafında yapılır ve tüm sayfalar okunur; aksi halde locks/ klasörü
         // büyüdükçe aktif kilit ilk sayfanın dışına düşer ve iki kişi aynı dosyayı check-out edebilir.
@@ -1045,12 +1068,115 @@ namespace PdmBridge.Core.Remote
                 var delReq = _service.Files.Delete(folderFileId);
                 delReq.SupportsAllDrives = true;
                 await ExecuteWithRetryAsync(() => delReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
+                _ensuredFolderIds.Clear();
                 return true;
             }
             catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound)
             {
                 return true;
             }
+        }
+
+        private const string SpreadsheetMimeType = "application/vnd.google-apps.spreadsheet";
+        private const string XlsxMimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+        public async Task<bool> TryReserveAsync(string relativePath, string owner, CancellationToken ct)
+        {
+            var norm = VaultPathResolver.Normalize(relativePath);
+            var folderPath = VaultPathResolver.Normalize(Path.GetDirectoryName(norm) ?? string.Empty);
+            var name = Path.GetFileName(norm);
+            var parentId = await EnsureFolderByPathAsync(folderPath, ct).ConfigureAwait(false);
+
+            async Task<IList<DriveFile>> ListSameNameAsync()
+            {
+                var req = _service.Files.List();
+                req.SupportsAllDrives = true;
+                req.IncludeItemsFromAllDrives = true;
+                req.Q = $"'{parentId}' in parents and name = '{EscapeQueryValue(name)}' and trashed = false";
+                req.Fields = "files(id,createdTime)";
+                req.PageSize = 20;
+                var res = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+                return res.Files ?? new List<DriveFile>();
+            }
+
+            if ((await ListSameNameAsync().ConfigureAwait(false)).Count > 0)
+                return false;
+
+            var meta = new DriveFile
+            {
+                Name = name,
+                Parents = new List<string> { parentId },
+                AppProperties = new Dictionary<string, string> { ["pdmReservedBy"] = owner ?? string.Empty }
+            };
+            var create = _service.Files.Create(meta);
+            create.SupportsAllDrives = true;
+            create.Fields = "id,createdTime";
+            var mine = await ExecuteWithRetryAsync(() => create.ExecuteAsync(ct), ct).ConfigureAwait(false);
+
+            // Aynı anda başka biri de oluşturduysa ilk oluşturan kazanır (kilitlerdeki kural).
+            var all = await ListSameNameAsync().ConfigureAwait(false);
+            var winner = all.OrderBy(f => f.CreatedTimeDateTimeOffset ?? DateTimeOffset.MaxValue).ThenBy(f => f.Id, StringComparer.Ordinal).FirstOrDefault();
+            if (winner == null || winner.Id == mine.Id)
+                return true;
+            try
+            {
+                var del = _service.Files.Update(new DriveFile { Trashed = true }, mine.Id);
+                del.SupportsAllDrives = true;
+                await ExecuteWithRetryAsync(() => del.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            }
+            catch (GoogleApiException ex)
+            {
+                PdmLog.Debug($"Kaybedilen rezervasyon silinemedi ({norm}): {ex.Message}");
+            }
+            return false;
+        }
+
+        public async Task RenameItemAsync(string fileId, string newName, CancellationToken ct)
+        {
+            var req = _service.Files.Update(new DriveFile { Name = newName }, fileId);
+            req.SupportsAllDrives = true;
+            req.Fields = "id,name";
+            await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+        }
+
+        public async Task<RemoteItem> UploadAsGoogleSheetAsync(string folderPath, string name, byte[] xlsx, CancellationToken ct)
+        {
+            var parentId = await EnsureFolderByPathAsync(folderPath, ct).ConfigureAwait(false);
+            var meta = new DriveFile { Name = name, MimeType = SpreadsheetMimeType, Parents = new List<string> { parentId } };
+            using var ms = new MemoryStream(xlsx);
+            var create = _service.Files.Create(meta, ms, XlsxMimeType);
+            create.SupportsAllDrives = true;
+            create.Fields = DefaultFileFields + ",webViewLink";
+            var progress = await create.UploadAsync(ct).ConfigureAwait(false);
+            if (progress.Status == UploadStatus.Failed)
+                throw progress.Exception ?? new IOException("Google Sheet yüklenemedi.");
+            var item = MapToRemoteItem(create.ResponseBody, VaultPathResolver.Normalize(folderPath) + "/" + name);
+            return item;
+        }
+
+        public async Task<byte[]?> DownloadSpreadsheetAsXlsxAsync(string fileId, CancellationToken ct)
+        {
+            var get = _service.Files.Get(fileId);
+            get.SupportsAllDrives = true;
+            get.Fields = "id,mimeType";
+            var f = await ExecuteWithRetryAsync(() => get.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            using var ms = new MemoryStream();
+            if (string.Equals(f.MimeType, SpreadsheetMimeType, StringComparison.OrdinalIgnoreCase))
+            {
+                var export = _service.Files.Export(fileId, XlsxMimeType);
+                var p = await export.DownloadAsync(ms, ct).ConfigureAwait(false);
+                if (p.Exception != null)
+                    throw p.Exception;
+            }
+            else if (string.Equals(f.MimeType, XlsxMimeType, StringComparison.OrdinalIgnoreCase))
+            {
+                await DownloadAsync(fileId, ms, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                return null;
+            }
+            return ms.ToArray();
         }
 
         public async Task MoveItemToFolderAsync(string fileId, string newParentFolderPath, CancellationToken ct)
@@ -1063,6 +1189,12 @@ namespace PdmBridge.Core.Remote
                 return;
 
             var targetFolderId = await EnsureFolderByPathAsync(newParentFolderPath, ct).ConfigureAwait(false);
+
+            // Zaten hedefte (ör. yarıda kalan bir taşıma tekrar çalıştırıldı): "ekle X, çıkar X" Shared Drive'da
+            // "exactly one parent" hatası verir, hiçbir şey yapma.
+            if (current.Parents != null && current.Parents.Contains(targetFolderId))
+                return;
+
             var prevParents = current.Parents != null ? string.Join(",", current.Parents) : string.Empty;
 
             var updateReq = _service.Files.Update(new DriveFile(), fileId);
@@ -1245,7 +1377,8 @@ namespace PdmBridge.Core.Remote
                 LastCheckInBy = checkInBy,
                 ApprovedBy = approvedBy,
                 ApprovedAtUtc = approvedAt,
-                RejectedFor = rejectedFor
+                RejectedFor = rejectedFor,
+                Description = f.Description ?? string.Empty
             };
         }
 

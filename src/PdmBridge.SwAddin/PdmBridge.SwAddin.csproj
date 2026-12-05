@@ -41,6 +41,11 @@
   <ItemGroup>
     <!-- Agent ve SOLIDWORKS eklentisinin ortak ipucu sistemi -->
     <Compile Include="..\Shared\HoverTips.cs" Link="UI\HoverTips.cs" />
+    <Compile Include="..\Shared\PartNamingDialog.cs" Link="UI\PartNamingDialog.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Açık kaynak bileşen lisansları: kurulum klasörüne kopyalanır (Apache-2.0 / MIT bunu şart koşar). -->
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

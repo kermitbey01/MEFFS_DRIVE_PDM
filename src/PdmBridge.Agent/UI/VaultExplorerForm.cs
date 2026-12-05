@@ -14,10 +14,12 @@ using PdmBridge.Shared.UI;
 
 namespace PdmBridge.Agent.UI
 {
-    public sealed class VaultExplorerForm : Form
+    public sealed partial class VaultExplorerForm : Form
     {
         private readonly AgentRuntime _runtime;
-        private readonly ListBox _subteamList;
+        private readonly TreeView _folderTree;
+        private string _folderTreeSignature = string.Empty;
+        private bool _updatingFolderTree;
         private readonly TextBox _searchBox;
         private readonly DataGridView _grid;
         private readonly Label _statusLabel;
@@ -113,6 +115,8 @@ namespace PdmBridge.Agent.UI
             MakeBtn("↩️ Undo Check-out", async (_, __) => await ExecuteSelectedCommandAsync(IpcCommandType.UndoCheckOut));
             MakeBtn("⬇️ Son Sürümü Al", async (_, __) => await ExecuteSelectedCommandAsync(IpcCommandType.GetLatest));
             MakeBtn("🚦 Durum / Onay...", async (_, __) => await ShowTransitionForSelectedAsync());
+            MakeBtn("📁 Taşı...", async (_, __) => await MoveSelectedAsync());
+            MakeBtn("✎ Yeniden Adlandır...", async (_, __) => await RenameSelectedAsync());
 
             // Bekleyen Onaylar: yalnızca yönetici ve alt takım onaylayıcılarına görünür (bkz. UpdateApprovalsButton).
             _btnApprovals = new ToolStripButton("✅ Bekleyen Onaylar")
@@ -139,13 +143,14 @@ namespace PdmBridge.Agent.UI
             _btnFixMode.Click += async (_, __) => await ToggleFixModeAsync();
             toolbar.Items.Add(_btnFixMode);
 
+            MakeBtn("📦 Üretim Paketi", async (_, __) => await CreateProductionPackageAsync());
+            MakeBtn("🖨 Yazdırılabilir Brief (PDF)", async (_, __) => await CreateProductionPackageAsync(briefOnly: true));
             MakeBtn("📜 Sürüm Geçmişi", (_, __) => ToggleHistoryForSelected());
             MakeBtn("📊 Depolama (500 GB)", (_, __) => new StorageForm(_runtime).ShowDialog(this));
             MakeBtn("📄 Loglar", (_, __) => LogFolderOpener.Open(this));            MakeBtn("⚙️ Ayarlar & Klasör Yapısı", (_, __) =>
             {
                 using var dlg = new SetupAndAdminForm(_runtime);
                 dlg.ShowDialog(this);
-                RefreshSubteamsList();
                 RefreshGrid();
             });
 
@@ -155,20 +160,44 @@ namespace PdmBridge.Agent.UI
                 SplitterDistance = 230
             };
 
-            var leftTop = new Panel { Dock = DockStyle.Top, Height = 58, Padding = new Padding(6) };
+            var leftTop = new Panel { Dock = DockStyle.Top, Height = 84, Padding = new Padding(6) };
             leftTop.Controls.Add(new Label { Text = "Dosya Ara:", Location = new Point(6, 6), AutoSize = true });
             _searchBox = new TextBox { Location = new Point(6, 26), Width = 210 };
             _searchBox.TextChanged += (_, __) => RefreshGrid();
             leftTop.Controls.Add(_searchBox);
+            // Teknik resimleri (.SLDDRW) tabloda göster / gizle; tercih bu bilgisayarda saklanır.
+            _showDrawings = new CheckBox
+            {
+                Text = "Teknik resimleri göster",
+                Location = new Point(6, 54),
+                AutoSize = true,
+                Checked = _runtime.ClientSettings.ShowDrawingsInExplorer
+            };
+            _showDrawings.CheckedChanged += (_, __) =>
+            {
+                _runtime.ClientSettings.ShowDrawingsInExplorer = _showDrawings.Checked;
+                try { _runtime.ClientSettings.Save(); }
+                catch (Exception ex) { PdmLog.Warn("Ayar kaydedilemedi (teknik resimleri göster).", ex); }
+                RefreshGrid();
+            };
+            leftTop.Controls.Add(_showDrawings);
 
-            _subteamList = new ListBox
+            // Sol menü: "Tüm Alt Takımlar" (Parçalar / Montajlar) ve alt takım klasörleri, kasadaki adlarıyla.
+            _folderTree = new TreeView
             {
                 Dock = DockStyle.Fill,
-                IntegralHeight = false
+                HideSelection = false,
+                ShowLines = true,
+                FullRowSelect = false,
+                ItemHeight = LogicalToDeviceUnits(22)
             };
-            _subteamList.SelectedIndexChanged += (_, __) => RefreshGrid();
+            _folderTree.AfterSelect += (_, __) =>
+            {
+                if (!_updatingFolderTree)
+                    RefreshGrid();
+            };
 
-            split.Panel1.Controls.Add(_subteamList);
+            split.Panel1.Controls.Add(_folderTree);
             split.Panel1.Controls.Add(leftTop);
 
             _grid = new DataGridView
@@ -195,12 +224,11 @@ namespace PdmBridge.Agent.UI
                 SortMode = DataGridViewColumnSortMode.NotSortable,
                 DefaultCellStyle = new DataGridViewCellStyle { Alignment = DataGridViewContentAlignment.MiddleCenter }
             });
-            _grid.Columns.Add("RelPath", "Dosya Yolu");
+            _grid.Columns.Add("RelPath", "Dosya");
             _grid.Columns.Add("State", "Durum");
             _grid.Columns.Add("Rev", "Rev");
             _grid.Columns.Add("Ver", "Sürüm");
             _grid.Columns.Add("LockedBy", "Kilitleyen");
-            _grid.Columns.Add("LocalStatus", "Yerel Durum");
             _grid.Columns.Add("CheckInBy", "Son Check-in");
             _grid.Columns.Add("ApprovedBy", "Onaylayan");
 
@@ -235,6 +263,36 @@ namespace PdmBridge.Agent.UI
             syncCol.HeaderCell.Style.Padding = new Padding(0);
             _grid.Columns.Add(syncCol);
             syncCol.DisplayIndex = 2;
+
+            // Teknik resim: ✔ var ve güncel, ⚠ resim modelin eski sürümünü gösteriyor, — resmi yok (çift tık: resimler).
+            var drawingCol = new DataGridViewTextBoxColumn
+            {
+                Name = "Drawing",
+                HeaderText = "📐",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = LogicalToDeviceUnits(40),
+                Resizable = DataGridViewTriState.False,
+                SortMode = DataGridViewColumnSortMode.Programmatic,
+                DefaultCellStyle = new DataGridViewCellStyle
+                {
+                    Alignment = DataGridViewContentAlignment.MiddleCenter,
+                    Font = new Font("Segoe UI", 11F, FontStyle.Bold)
+                }
+            };
+            drawingCol.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            drawingCol.HeaderCell.Style.Padding = new Padding(0);
+            drawingCol.HeaderCell.ToolTipText = "Teknik resim:✔ var ve güncel · ⚠ resim modelin eski sürümünü gösteriyor · — resmi yok. " +
+                                                "Çift tık: resimler. Başlığa tıklayın: resimliler / resimsizler bir arada (tekrar tıklayınca ters, üçüncüde normal sıra).";
+            _grid.ColumnHeaderMouseClick += (_, e) =>
+            {
+                if (e.ColumnIndex < 0 || _grid.Columns[e.ColumnIndex].Name != "Drawing")
+                    return;
+                // Sırayla: resimliler önce → resimsizler önce → normal (yola göre).
+                _drawingSort = (_drawingSort + 1) % 3;
+                RefreshGrid();
+            };
+            _grid.Columns.Add(drawingCol);
+            drawingCol.DisplayIndex = 3;
             _grid.CellPainting += (_, e) =>
             {
                 if (e.RowIndex < 0 || e.ColumnIndex < 0 || _grid.Columns[e.ColumnIndex].Name != "Sync" || e.Graphics == null)
@@ -245,10 +303,16 @@ namespace PdmBridge.Agent.UI
                 e.Handled = true;
             };
 
-            // Dosya yolu en geniş sütun olsun, kısa sütunlar (Rev, Sürüm) dar kalsın.
+            // Dosya adı en geniş sütun olsun. Rev ve Sürüm her zaman tam görünür (içeriğe göre genişlik); yer
+            // daralınca önce Durum sütunu kısılır (tam metni üzerine gelince).
             _grid.Columns["RelPath"]!.FillWeight = 300;
-            _grid.Columns["Rev"]!.FillWeight = 40;
-            _grid.Columns["Ver"]!.FillWeight = 40;
+            _grid.Columns["State"]!.FillWeight = 60;
+            _grid.Columns["State"]!.MinimumWidth = LogicalToDeviceUnits(60);
+            foreach (var name in new[] { "Rev", "Ver" })
+            {
+                _grid.Columns[name]!.AutoSizeMode = DataGridViewAutoSizeColumnMode.AllCells;
+                _grid.Columns[name]!.Resizable = DataGridViewTriState.False;
+            }
 
             _grid.CellClick += async (_, e) =>
             {
@@ -273,6 +337,13 @@ namespace PdmBridge.Agent.UI
 
                 // Hata düzeltme modunda Rev/Sürüm hücresi tek tıkla düzeltme penceresini zaten açıyor.
                 var colName = e.ColumnIndex >= 0 ? _grid.Columns[e.ColumnIndex].Name : string.Empty;
+
+                if (colName == "Drawing" && !DrawingCatalog.IsDrawing(f.RelativePath) && !string.IsNullOrEmpty(f.FileId))
+                {
+                    ShowDetailsFor(f);
+                    _detailsForm?.ShowDrawingsTab();
+                    return;
+                }
 
                 // "⚠ Reddedildi" yazısına çift tık: red notu ve "gördüm" penceresi.
                 if (colName == "State" && IsRejectedForMe(f))
@@ -324,6 +395,23 @@ namespace PdmBridge.Agent.UI
                 (_, __) => ShowDetailsForSelected());
             detailsItem.Font = new Font(detailsItem.Font, FontStyle.Bold);
             gridMenu.Items.Add(detailsItem);
+            var structureItem = new ToolStripMenuItem("🧩 Yapı ağacı (parçalar ve adetler)…", null, (_, __) => ShowStructureForSelected());
+            gridMenu.Items.Add(structureItem);
+            gridMenu.Items.Add("📦 Üretim paketi oluştur (zip)…", null, async (_, __) => await CreateProductionPackageAsync());
+            gridMenu.Items.Add("🖨 Yazdırılabilir brief indir (PDF)…", null, async (_, __) => await CreateProductionPackageAsync(briefOnly: true));
+            gridMenu.Items.Add(new ToolStripSeparator());
+            gridMenu.Items.Add("📁 Başka klasöre taşı…", null, async (_, __) => await MoveSelectedAsync());
+            var renameItem = new ToolStripMenuItem("✎ Yeniden adlandır…", null, async (_, __) => await RenameSelectedAsync());
+            gridMenu.Items.Add(renameItem);
+            var descItem = new ToolStripMenuItem("✏ Açıklamayı düzenle…", null, async (_, __) => await EditDescriptionForSelectedAsync());
+            gridMenu.Items.Add(descItem);
+            var revealItem = new ToolStripMenuItem("📂 Dosya konumunu aç (bilgisayarda)", null, (_, __) =>
+            {
+                var f = GetSelectedFiles().FirstOrDefault();
+                if (f != null)
+                    RevealInExplorer(f);
+            });
+            gridMenu.Items.Add(revealItem);
             var rejectAckItem = new ToolStripMenuItem("⚠ Red notunu gör / uyarıyı kaldır…", null, async (_, __) =>
             {
                 var f = GetSelectedFiles().FirstOrDefault();
@@ -356,6 +444,10 @@ namespace PdmBridge.Agent.UI
                     return;
                 }
                 fixMenuItem.Visible = _fixModeOn;
+                descItem.Enabled = selectedFiles.Count == 1;
+                revealItem.Enabled = selectedFiles.Count == 1;
+                renameItem.Enabled = selectedFiles.Count == 1 && !DrawingCatalog.IsDrawing(selectedFiles[0].RelativePath);
+                structureItem.Visible = selectedFiles.Count == 1 && AssemblyCheckOutPrompt.IsAssemblyPath(selectedFiles[0].RelativePath);
                 rejectAckItem.Visible = selectedFiles.Count == 1 && IsRejectedForMe(selectedFiles[0]);
                 // Yalnızca hata düzeltme modunda ve seçimde turuncu (güncellenmeli) bir montaj varsa.
                 ackOutdatedItem.Visible = _fixModeOn && selectedFiles.Any(IsOutdated);
@@ -413,21 +505,97 @@ namespace PdmBridge.Agent.UI
                     split.Panel1MinSize,
                     Math.Min((int)(split.Width * 0.18), LogicalToDeviceUnits(260)));
 
-                RefreshSubteamsList();
                 RefreshGrid();
             };
         }
 
-        private void RefreshSubteamsList()
+        /// <summary>
+        /// Sol menüyü kasadaki klasörlere göre günceller. Yapı değişmediyse yalnızca sayılar yenilenir (açık/kapalı
+        /// düğümler ve seçim bozulmasın); değiştiyse yeniden kurulur, seçim ve açık düğümler anahtarlarıyla korunur.
+        /// Seçili düğümün filtresini döndürür.
+        /// </summary>
+        private ExplorerTreeNode? UpdateFolderTree(IReadOnlyList<VaultFile> all)
         {
-            var prev = _subteamList.SelectedItem?.ToString();
-            _subteamList.Items.Clear();
-            _subteamList.Items.Add("Tüm Alt Takımlar");
-            foreach (var sub in _runtime.VaultConfig.Subteams.Keys)
-                _subteamList.Items.Add(sub);
+            var nodes = ExplorerTree.Build(_runtime.VaultConfig, all.Select(f => f.RelativePath));
+            // Sayılar, "Teknik resimleri göster" seçimine uyar (arama kutusuna değil).
+            var countable = _showDrawings.Checked
+                ? all
+                : all.Where(f => !DrawingCatalog.IsDrawing(f.RelativePath)).ToList();
+            string Label(ExplorerTreeNode n) => $"{n.Text} ({countable.Count(f => n.Matches(f.RelativePath))})";
 
-            int idx = prev != null ? _subteamList.Items.IndexOf(prev) : 0;
-            _subteamList.SelectedIndex = idx >= 0 ? idx : 0;
+            var flat = nodes.SelectMany(n => n.SelfAndDescendants()).ToList();
+            var signature = string.Join("|", flat.Select(n => n.Key));
+
+            _updatingFolderTree = true;
+            try
+            {
+                if (signature == _folderTreeSignature && _folderTree.Nodes.Count > 0)
+                {
+                    var byKey = flat.ToDictionary(n => n.Key, StringComparer.OrdinalIgnoreCase);
+                    foreach (var tn in AllTreeNodes(_folderTree.Nodes))
+                    {
+                        if (tn.Name != null && byKey.TryGetValue(tn.Name, out var n))
+                        {
+                            tn.Tag = n;
+                            var text = Label(n);
+                            if (tn.Text != text)
+                                tn.Text = text;
+                        }
+                    }
+                }
+                else
+                {
+                    var selectedKey = _folderTree.SelectedNode?.Name;
+                    var expanded = new HashSet<string>(
+                        AllTreeNodes(_folderTree.Nodes).Where(t => t.IsExpanded).Select(t => t.Name),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    _folderTree.BeginUpdate();
+                    try
+                    {
+                        _folderTree.Nodes.Clear();
+                        TreeNode Make(ExplorerTreeNode n)
+                        {
+                            var tn = new TreeNode(Label(n)) { Name = n.Key, Tag = n };
+                            foreach (var c in n.Children)
+                                tn.Nodes.Add(Make(c));
+                            return tn;
+                        }
+                        foreach (var n in nodes)
+                            _folderTree.Nodes.Add(Make(n));
+
+                        // Hepsi kapalı gelir; yalnızca kullanıcının açtıkları (yenilemeden önce açık olanlar) açık kalır.
+                        foreach (var tn in AllTreeNodes(_folderTree.Nodes))
+                            if (tn.Nodes.Count > 0 && expanded.Contains(tn.Name))
+                                tn.Expand();
+
+                        var toSelect = selectedKey != null ? _folderTree.Nodes.Find(selectedKey, true).FirstOrDefault() : null;
+                        _folderTree.SelectedNode = toSelect ?? _folderTree.Nodes[0];
+                    }
+                    finally
+                    {
+                        _folderTree.EndUpdate();
+                    }
+                    _folderTreeSignature = signature;
+                    _folderTree.SelectedNode?.EnsureVisible();
+                }
+            }
+            finally
+            {
+                _updatingFolderTree = false;
+            }
+
+            return _folderTree.SelectedNode?.Tag as ExplorerTreeNode;
+        }
+
+        private static IEnumerable<TreeNode> AllTreeNodes(TreeNodeCollection nodes)
+        {
+            foreach (TreeNode n in nodes)
+            {
+                yield return n;
+                foreach (var c in AllTreeNodes(n.Nodes))
+                    yield return c;
+            }
         }
 
         private ReferenceIndex? _subscribedIndex;
@@ -456,24 +624,23 @@ namespace PdmBridge.Agent.UI
             EnsureIndexSubscribed();
             _ = LoadSyncTreeAsync();
             var all = _runtime.Db.GetAllFiles();
-            var resolver = new VaultPathResolver(_runtime.VaultConfig);
-            var selectedSubteam = _subteamList.SelectedItem?.ToString();
+            var folderFilter = UpdateFolderTree(all);
             var query = _searchBox.Text.Trim();
 
             var filtered = all.Where(f =>
             {
-                if (!string.IsNullOrEmpty(selectedSubteam) && selectedSubteam != "Tüm Alt Takımlar")
-                {
-                    var match = resolver.MatchSubteam(f.RelativePath);
-                    if (!string.Equals(match.SubteamName, selectedSubteam, StringComparison.OrdinalIgnoreCase))
-                        return false;
-                }
+                if (folderFilter != null && !folderFilter.Matches(f.RelativePath))
+                    return false;
 
                 if (!string.IsNullOrEmpty(query) &&
-                    f.RelativePath.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)
+                    f.RelativePath.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    (f.Description ?? string.Empty).IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)
                 {
                     return false;
                 }
+
+                if (!_showDrawings.Checked && DrawingCatalog.IsDrawing(f.RelativePath))
+                    return false;
 
                 return true;
             }).ToList();
@@ -490,9 +657,29 @@ namespace PdmBridge.Agent.UI
                 .GroupBy(x => x.FileId, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             var outdated = FileUsageQuery.Outdated(_runtime, byFileId);
+            _drawingMap = _runtime.ReferenceIndex != null
+                ? DrawingCatalog.BuildMap(_runtime.ReferenceIndex)
+                : new Dictionary<string, List<DrawingLink>>();
             _outdatedCount = outdated.Keys.Count(id => byFileId.ContainsKey(id));
             _outdatedMap = outdated;
             _filesById = byFileId;
+
+            // Resim sütununa göre sıralama: resimliler (önce eskiyen resmi olanlar) ve resimsizler bir araya toplanır.
+            // Her yenilemede uygulanır; açık geçmiş satırları dosyalarının altında kalır.
+            if (_drawingSort != 0)
+            {
+                // Resimliler önce: ⚠, ✔, —. Resimsizler önce: —, ⚠, ✔. Resim dosyalarının kendisi her iki yönde en altta.
+                int Key(VaultFile x)
+                {
+                    var r = DrawingRank(x);
+                    return _drawingSort == 1 || r == 3 ? r : r == 2 ? 0 : r + 1;
+                }
+                var byRank = filtered.OrderBy(Key)
+                    .ThenBy(x => x.RelativePath, StringComparer.OrdinalIgnoreCase);
+                filtered = byRank.ToList();
+            }
+            _grid.Columns["Drawing"]!.HeaderCell.SortGlyphDirection = _drawingSort == 1 ? SortOrder.Ascending
+                : _drawingSort == 2 ? SortOrder.Descending : SortOrder.None;
 
             _displayedFiles = filtered;
             _refreshingGrid = true; // Satırlar yeniden kurulurken seçim değişimleri önizlemeyi titretmesin
@@ -504,18 +691,16 @@ namespace PdmBridge.Agent.UI
                     ? $"{f.LockOwnerDisplayName} ({f.LockOwnerEmail})"
                     : "—";
 
-                string localStatusText = FormatSyncStatus(f.Status);
                 bool canExpand = !string.IsNullOrEmpty(f.FileId);
                 bool isOpen = canExpand && _expanded.Contains(f.RelativePath);
 
                 int rowIdx = _grid.Rows.Add(
                     canExpand ? (isOpen ? "▼" : "▶") : string.Empty,
-                    f.RelativePath,
+                    System.IO.Path.GetFileName(f.RelativePath), // yalnızca ad + uzantı; klasör soldaki ağaçta
                     _pendingStateText.TryGetValue(f.RelativePath, out var pendingText) ? pendingText : f.State.ToDisplayText(),
                     $"Rev {f.Revision}",
                     f.Version > 0 ? $"v{f.Version}" : "Yeni",
                     lockText,
-                    localStatusText,
                     string.IsNullOrEmpty(f.LastCheckInBy) ? "—" : f.LastCheckInBy,
                     string.IsNullOrEmpty(f.ApprovedBy) ? "—" : f.ApprovedBy);
 
@@ -523,6 +708,9 @@ namespace PdmBridge.Agent.UI
                 row.Tag = f;
                 row.Height = LogicalToDeviceUnits(48);
                 row.Cells["Thumb"].Value = GetRowThumbnail(f);
+                // Üzerine gelince: kasadaki klasörü ve açıklama.
+                row.Cells["RelPath"].ToolTipText = f.RelativePath +
+                    (string.IsNullOrEmpty(f.Description) ? string.Empty : "\n\n" + FileDescriptions.Clean(f.Description));
                 if (!string.IsNullOrEmpty(f.FileId) && outdated.TryGetValue(f.FileId, out var changed))
                 {
                     // Turuncu: içindeki bir parça/alt montaj bu montajın son check-in'inden sonra güncellendi.
@@ -542,6 +730,7 @@ namespace PdmBridge.Agent.UI
                     row.DefaultCellStyle.BackColor = Color.FromArgb(228, 240, 255);
                 UpdateSyncCell(row, f);
                 MarkRejectedForMe(row, f);
+                UpdateDrawingCell(row, f);
 
                 if (isOpen)
                 {
@@ -682,7 +871,7 @@ namespace PdmBridge.Agent.UI
                 object[] cells;
                 if (entry == null)
                 {
-                    cells = new object[] { string.Empty, "      ↳ " + text, "", "", "", "", "", "", "" };
+                    cells = new object[] { string.Empty, "      ↳ " + text, "", "", "", "", "", "" };
                 }
                 else
                 {
@@ -699,8 +888,7 @@ namespace PdmBridge.Agent.UI
                         $"v{entry.Version}",
                         string.IsNullOrWhiteSpace(entry.UserDisplayName) ? entry.UserEmail : entry.UserDisplayName,
                         entry.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
-                        entry.UserEmail,
-                        ""
+                        entry.UserEmail
                     };
                 }
 
@@ -723,6 +911,8 @@ namespace PdmBridge.Agent.UI
                 case "ForceUnlock": return "Kilit zorla açıldı";
                 case "StateTransition": return "Durum geçişi";
                 case "ManualFix": return "🛠 Hata düzeltme";
+                case FileDescriptions.HistoryEvent: return "✏ Açıklama değişti";
+                case FileRelocation.HistoryEvent: return "📁 Taşındı";
                 default: return eventType;
             }
         }
@@ -1170,6 +1360,34 @@ namespace PdmBridge.Agent.UI
             System.IO.Path.Combine(_runtime.ClientSettings.LocalVaultPath,
                 file.RelativePath.Replace('/', System.IO.Path.DirectorySeparatorChar));
 
+        /// <summary>Dosyanın bilgisayardaki klasörünü Windows Gezgini'nde açar, dosya seçili gelir.</summary>
+        private void RevealInExplorer(VaultFile file)
+        {
+            var local = GetLocalPath(file);
+            try
+            {
+                if (System.IO.File.Exists(local))
+                {
+                    System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{local}\"");
+                    return;
+                }
+                var dir = System.IO.Path.GetDirectoryName(local);
+                if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
+                {
+                    MessageBox.Show(this, $"{System.IO.Path.GetFileName(local)} bu bilgisayara henüz inmemiş; klasörü açılıyor.",
+                        "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    System.Diagnostics.Process.Start("explorer.exe", $"\"{dir}\"");
+                    return;
+                }
+                MessageBox.Show(this, $"Dosya bu bilgisayarda yok:\n{local}\n\nSenkron tamamlanınca tekrar deneyin.",
+                    "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Klasör açılamadı:\n" + ex.Message, "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         /// <summary>Dosya tablosunun sağındaki önizleme kutusu: seçili parçanın SOLIDWORKS önizlemesi ve özet bilgisi.</summary>
         private Control BuildPreviewPanel()
         {
@@ -1353,8 +1571,12 @@ namespace PdmBridge.Agent.UI
             if (row == null)
             {
                 _searchBox.Text = string.Empty;   // TextChanged → RefreshGrid
-                if (_subteamList.Items.Count > 0 && _subteamList.SelectedIndex != 0)
-                    _subteamList.SelectedIndex = 0; // "Tüm Alt Takımlar"
+                if (_folderTree.Nodes.Count > 0 && _folderTree.SelectedNode != _folderTree.Nodes[0])
+                {
+                    _updatingFolderTree = true; // Aşağıdaki RefreshGrid yeter; seçim değişimi ikinci kez yenilemesin
+                    try { _folderTree.SelectedNode = _folderTree.Nodes[0]; } // "Tüm Alt Takımlar"
+                    finally { _updatingFolderTree = false; }
+                }
                 RefreshGrid();
                 row = FindRow();
             }
@@ -1383,6 +1605,127 @@ namespace PdmBridge.Agent.UI
         }
 
         private NotificationStack _notificationStack = null!;
+
+        /// <summary>
+        /// Üretim paketi: seçili parça (montajda tüm alt parçalar), teknik resimleri ve tasarım brief'i (PDF) tek zip'te.
+        /// Dosyalar kasadaki son sürümden indirilir. Resim seçildiyse gösterdiği modelin paketi hazırlanır.
+        /// </summary>
+        private async Task CreateProductionPackageAsync(bool briefOnly = false)
+        {
+            var title = briefOnly ? "PDM Bridge — Yazdırılabilir Brief" : "PDM Bridge — Üretim Paketi";
+            var selected = GetSelectedFiles().FirstOrDefault();
+            if (selected == null || string.IsNullOrEmpty(selected.FileId))
+            {
+                MessageBox.Show(this, "Önce kasadaki bir parça ya da montaj seçin.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            var subject = ProductionPackage.SubjectFor(_runtime, selected);
+            if (subject == null || string.IsNullOrEmpty(subject.FileId))
+            {
+                MessageBox.Show(this, "Bu teknik resmin gösterdiği model bulunamadı (resim SOLIDWORKS görev panelinden check-in yapılınca belli olur).",
+                    title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string zipPath;
+            using (var dlg = new SaveFileDialog
+                   {
+                       Title = briefOnly ? "Brief'i kaydet (PDF)" : "Üretim paketini kaydet",
+                       Filter = briefOnly ? "PDF belgesi (*.pdf)|*.pdf" : "Zip arşivi (*.zip)|*.zip",
+                       FileName = briefOnly ? ProductionPackage.DefaultBriefFileName(subject) : ProductionPackage.DefaultFileName(subject),
+                       InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+                       OverwritePrompt = true
+                   })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                    return;
+                zipPath = dlg.FileName;
+            }
+
+            UseWaitCursor = true;
+            var progress = new Progress<string>(m => SetActionStatus("📦 " + m, TimeSpan.FromMinutes(5)));
+            BriefData data;
+            try
+            {
+                data = await ProductionPackage.BuildAsync(_runtime, subject, zipPath, progress, CancellationToken.None, briefOnly);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"Üretim paketi oluşturulamadı: {subject.RelativePath}", ex);
+                SetActionStatus(null, TimeSpan.Zero);
+                MessageBox.Show(this, "Paket oluşturulamadı:\n\n" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            finally
+            {
+                UseWaitCursor = false;
+            }
+
+            SetActionStatus((briefOnly ? "✔ Brief: " : "✔ Üretim paketi: ") + System.IO.Path.GetFileName(zipPath), TimeSpan.FromSeconds(20));
+            var warnings = data.Warnings.Count == 0
+                ? string.Empty
+                : "\n\nUyarılar (brief'te de yazıyor):\n" + string.Join("\n", data.Warnings.Take(6).Select(w => "• " + w)) +
+                  (data.Warnings.Count > 6 ? $"\n… ve {data.Warnings.Count - 6} uyarı daha" : string.Empty);
+            var done = briefOnly
+                ? $"Brief oluşturuldu:\n{zipPath}\n\n{data.Drawings.Count} teknik resim sayfası dahil." + warnings + "\n\nŞimdi açılsın mı?"
+                : $"Paket oluşturuldu:\n{zipPath}\n\n{data.Contents.Count} dosya: model, {data.Drawings.Count} teknik resim, brief (PDF)." +
+                  warnings + "\n\nKlasörde gösterilsin mi?";
+            if (MessageBox.Show(this, done, title, MessageBoxButtons.YesNo,
+                    data.Warnings.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information) == DialogResult.Yes)
+            {
+                try
+                {
+                    if (briefOnly)
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(zipPath) { UseShellExecute = true });
+                    else
+                        System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{zipPath}\"");
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Warn("Klasör açılamadı.", ex);
+                }
+            }
+        }
+
+        private Dictionary<string, List<DrawingLink>> _drawingMap = new Dictionary<string, List<DrawingLink>>();
+
+        /// <summary>0: sıralama yok, 1: resimliler önce, 2: resimsizler önce.</summary>
+        private int _drawingSort;
+        private CheckBox _showDrawings = null!;
+
+        /// <summary>Sıralama grubu: 0 resmi eski (⚠), 1 resmi güncel (✔), 2 resmi yok (—), 3 resmin kendisi / kasada değil.</summary>
+        private int DrawingRank(VaultFile f)
+        {
+            if (DrawingCatalog.IsDrawing(f.RelativePath) || string.IsNullOrEmpty(f.FileId))
+                return 3;
+            if (!_drawingMap.TryGetValue(f.FileId, out var links) || links.Count == 0)
+                return 2;
+            return links.Any(l => l.IsOutdated(f.Version)) ? 0 : 1;
+        }
+
+        private void UpdateDrawingCell(DataGridViewRow row, VaultFile f)
+        {
+            var cell = row.Cells["Drawing"];
+            if (DrawingCatalog.IsDrawing(f.RelativePath) || string.IsNullOrEmpty(f.FileId))
+            {
+                cell.Value = string.Empty;
+                return;
+            }
+            if (!_drawingMap.TryGetValue(f.FileId, out var links) || links.Count == 0)
+            {
+                cell.Value = "—";
+                cell.Style.ForeColor = Color.FromArgb(170, 170, 170);
+                cell.ToolTipText = "Teknik resmi yok.";
+                return;
+            }
+            var stale = links.Where(l => l.IsOutdated(f.Version)).ToList();
+            cell.Value = stale.Count > 0 ? "⚠" : "✔";
+            cell.Style.ForeColor = stale.Count > 0 ? Color.FromArgb(200, 110, 0) : Color.FromArgb(40, 150, 60);
+            cell.ToolTipText = string.Join("\n", links.Select(l =>
+                System.IO.Path.GetFileName(l.DrawingPath) + (l.IsOutdated(f.Version)
+                    ? $" — ⚠ v{l.RecordedModelVersion}'i gösteriyor, model v{f.Version}"
+                    : " — güncel"))) + "\nÇift tık: teknik resimler";
+        }
 
         private void PlaceNotifications()
         {

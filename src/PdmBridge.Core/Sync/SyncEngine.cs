@@ -307,6 +307,7 @@ namespace PdmBridge.Core.Sync
                 ApprovedBy = item.ApprovedBy,
                 ApprovedAtUtc = item.ApprovedAtUtc,
                 RejectedFor = item.RejectedFor,
+                Description = item.Description,
                 LastUpdatedUtc = item.ModifiedTimeUtc,
                 Status = lockedByMe
                     ? LocalSyncStatus.CheckedOutByMe

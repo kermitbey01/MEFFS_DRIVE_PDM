@@ -504,6 +504,38 @@ namespace PdmBridge.SwAddin.Interop
         }
 
         /// <summary>
+        /// SOLIDWORKS'te açık bir teknik resmi (tüm sayfalarıyla) vektör PDF olarak kaydeder. Resimde kaydedilmemiş değişiklik
+        /// varsa kaydetmez (PDF, check-in edilen dosyayla aynı olmalı). Başarılıysa true.
+        /// </summary>
+        public static bool ExportOpenDrawingPdf(object? swAppObj, string drawingPath, string pdfPath)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null || !string.Equals(Path.GetExtension(drawingPath), ".slddrw", StringComparison.OrdinalIgnoreCase))
+                return false;
+            WarnIfOffUiThread(nameof(ExportOpenDrawingPdf));
+            try
+            {
+                if (!(swApp.GetOpenDocumentByName(drawingPath) is IModelDoc2 doc) || doc.GetSaveFlag())
+                    return false;
+                var pdfData = (IExportPdfData)swApp.GetExportFileData(1); // swExportPdfData
+                pdfData.SetSheets(1, null);                              // swExportData_ExportAllSheets
+                int errors = 0, warnings = 0;
+                bool ok = doc.Extension.SaveAs(pdfPath, 0, 1, pdfData, ref errors, ref warnings); // güncel sürüm, sessiz
+                if (!ok || !File.Exists(pdfPath))
+                {
+                    PdmLog.Debug($"Resim PDF'e kaydedilemedi ({drawingPath}): hata {errors}");
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Warn($"Resim PDF'e kaydedilemedi: {drawingPath}", ex);
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Açık bir belgenin (montajın içinde yüklü parçalar dahil) bellekteki salt-okunur durumunu değiştirir.
         /// Belge açık değilse bir şey yapmaz; SOLIDWORKS onu bir dahaki açılışta dosya özniteliğinden okur.
         /// </summary>

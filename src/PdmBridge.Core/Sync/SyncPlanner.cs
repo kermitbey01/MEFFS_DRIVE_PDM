@@ -114,6 +114,7 @@ namespace PdmBridge.Core.Sync
                     ApprovedBy = remote.ApprovedBy,
                     ApprovedAtUtc = remote.ApprovedAtUtc,
                     RejectedFor = remote.RejectedFor,
+                    Description = remote.Description,
                     LastUpdatedUtc = remote.ModifiedTimeUtc
                 };
 

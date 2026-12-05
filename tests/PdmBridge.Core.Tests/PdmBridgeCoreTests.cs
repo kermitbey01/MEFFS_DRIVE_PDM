@@ -23,18 +23,18 @@ namespace PdmBridge.Core.Tests
             var resolver = new VaultPathResolver(cfg);
 
             var verPath = resolver.GetVersionArchiveFilePath(
-                "FS2026/Chassis/Subassemblies/front_hoop.sldprt",
+                "FS2026/10_CH_Chassis/Subassemblies/front_hoop.sldprt",
                 version: 3,
                 revision: "01");
 
             Assert.Equal(
-                "FS2026/Chassis/_Versiyonlar/Subassemblies/front_hoop.sldprt/v003_R01/front_hoop.sldprt",
+                "FS2026/10_CH_Chassis/_Versiyonlar/Subassemblies/front_hoop.sldprt/v003_R01/front_hoop.sldprt",
                 verPath);
 
-            Assert.True(resolver.IsIgnored("FS2026/Chassis/_Versiyonlar/Subassemblies/front_hoop.sldprt/v003_R01/front_hoop.sldprt"));
+            Assert.True(resolver.IsIgnored("FS2026/10_CH_Chassis/_Versiyonlar/Subassemblies/front_hoop.sldprt/v003_R01/front_hoop.sldprt"));
             Assert.True(resolver.IsIgnored(".pdmbridge/vault.json"));
-            Assert.True(resolver.IsIgnored("FS2026/Chassis/~$front_hoop.sldprt"));
-            Assert.False(resolver.IsIgnored("FS2026/Chassis/Subassemblies/front_hoop.sldprt"));
+            Assert.True(resolver.IsIgnored("FS2026/10_CH_Chassis/~$front_hoop.sldprt"));
+            Assert.False(resolver.IsIgnored("FS2026/10_CH_Chassis/Subassemblies/front_hoop.sldprt"));
 
             // Now change season and version placement dynamically via config
             cfg.SeasonFolder = "FS2027";
@@ -87,7 +87,7 @@ namespace PdmBridge.Core.Tests
                 {
                     FileId = "f1",
                     Name = "wishbone.sldprt",
-                    RelativePath = "FS2026/Suspension/wishbone.sldprt",
+                    RelativePath = "FS2026/20_SU_Suspension/wishbone.sldprt",
                     HeadRevisionId = "rev-2",
                     Md5Checksum = "md5-remote-2",
                     State = WorkflowState.Calismada,
@@ -98,7 +98,7 @@ namespace PdmBridge.Core.Tests
                 {
                     FileId = "f2",
                     Name = "upright.sldprt",
-                    RelativePath = "FS2026/Suspension/upright.sldprt",
+                    RelativePath = "FS2026/20_SU_Suspension/upright.sldprt",
                     HeadRevisionId = "rev-1",
                     Md5Checksum = "md5-upright-1",
                     State = WorkflowState.Calismada,
@@ -112,7 +112,7 @@ namespace PdmBridge.Core.Tests
                 new VaultFile
                 {
                     FileId = "f2",
-                    RelativePath = "FS2026/Suspension/upright.sldprt",
+                    RelativePath = "FS2026/20_SU_Suspension/upright.sldprt",
                     BaseRevisionId = "rev-1",
                     Md5 = "md5-upright-1"
                 }
@@ -122,7 +122,7 @@ namespace PdmBridge.Core.Tests
             {
                 new LocalDiskFile
                 {
-                    RelativePath = "FS2026/Suspension/upright.sldprt",
+                    RelativePath = "FS2026/20_SU_Suspension/upright.sldprt",
                     Md5 = "md5-modified-without-checkout",
                     IsReadOnly = false
                 }
@@ -136,10 +136,10 @@ namespace PdmBridge.Core.Tests
                 userA,
                 resolver);
 
-            var f1Action = actions.Single(a => a.RelativePath == "FS2026/Suspension/wishbone.sldprt");
+            var f1Action = actions.Single(a => a.RelativePath == "FS2026/20_SU_Suspension/wishbone.sldprt");
             Assert.Equal(SyncActionType.Download, f1Action.Type);
 
-            var f2Action = actions.Single(a => a.RelativePath == "FS2026/Suspension/upright.sldprt");
+            var f2Action = actions.Single(a => a.RelativePath == "FS2026/20_SU_Suspension/upright.sldprt");
             Assert.Equal(SyncActionType.Conflict, f2Action.Type);
         }
 
@@ -149,7 +149,7 @@ namespace PdmBridge.Core.Tests
             var store = new FakeRemoteStore();
             using var ms = new MemoryStream(Encoding.UTF8.GetBytes("cad-data"));
             var remoteFile = await store.CreateOrUpdateFileByPathAsync(
-                "FS2026/Chassis/frame.sldprt",
+                "FS2026/10_CH_Chassis/frame.sldprt",
                 ms,
                 WorkflowState.Calismada,
                 "00",
@@ -232,7 +232,7 @@ namespace PdmBridge.Core.Tests
                 var lockSvc = new LockService(store, db, tempDir, me, TimeSpan.Zero);
                 var checkInSvc = new CheckInService(store, db, archive, tempDir, me, cfg);
 
-                var rel = "FS2026/Chassis/Parts/pim.sldprt";
+                var rel = "FS2026/10_CH_Chassis/Parts/pim.sldprt";
                 var full = Path.Combine(tempDir, rel.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(full)!);
                 File.WriteAllText(full, "pim-v1");
@@ -293,8 +293,8 @@ namespace PdmBridge.Core.Tests
                 var workflowSvc = new WorkflowEngine(store, db, archive, tempDir, designer, cfg, TimeSpan.Zero);
 
                 // 1) Designer creates a part and an assembly locally and checks them in
-                var partRel = "FS2026/Chassis/Parts/bracket.sldprt";
-                var asmRel = "FS2026/Chassis/Subassemblies/pedalbox.sldasm";
+                var partRel = "FS2026/10_CH_Chassis/Parts/bracket.sldprt";
+                var asmRel = "FS2026/10_CH_Chassis/Subassemblies/pedalbox.sldasm";
                 var partFull = Path.Combine(tempDir, partRel.Replace('/', Path.DirectorySeparatorChar));
                 var asmFull = Path.Combine(tempDir, asmRel.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(partFull)!);
@@ -310,8 +310,8 @@ namespace PdmBridge.Core.Tests
                 var asmCi1 = await checkInSvc.CheckInAsync(asmRel, "İlk montaj", new[] { partRel }, CancellationToken.None);
                 Assert.True(asmCi1.IsSuccess);
 
-                // Verify version copy was saved inside FS2026/Chassis/_Versiyonlar/... with original filename
-                var expectedArchivePath = "FS2026/Chassis/_Versiyonlar/Parts/bracket.sldprt/v001_R00/bracket.sldprt";
+                // Verify version copy was saved inside FS2026/10_CH_Chassis/_Versiyonlar/... with original filename
+                var expectedArchivePath = "FS2026/10_CH_Chassis/_Versiyonlar/Parts/bracket.sldprt/v001_R00/bracket.sldprt";
                 var archivedItem = await store.GetFileByRelativePathAsync(expectedArchivePath, CancellationToken.None);
                 Assert.NotNull(archivedItem);
 

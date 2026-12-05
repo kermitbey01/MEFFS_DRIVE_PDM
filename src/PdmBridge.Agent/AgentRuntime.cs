@@ -62,6 +62,56 @@ namespace PdmBridge.Agent
         public StorageMonitor? StorageMonitor => _storageMonitor;
         /// <summary>Montaj ↔ parça kullanım dizini ("Bu montajda kullanılanlar" / "Kullanıldığı montajlar").</summary>
         public ReferenceIndex? ReferenceIndex => _referenceIndex;
+
+        /// <summary>Parça isimlendirme listeleri (Google Sheet'ten).</summary>
+        public NamingCatalogService Naming { get; } = new NamingCatalogService();
+
+        /// <summary>
+        /// Seçim ekranı için: liste, takım klasörleri, (takım verildiyse) tahmini numara. ReservePartNumber: numarayı Drive'da
+        /// rezerve eder (çevrimdışıyken yapılamaz: iki kişi aynı numarayı alabilirdi).
+        /// </summary>
+        public async Task<IpcResponse> HandleNamingAsync(IpcRequest req, IpcResponse resp, CancellationToken ct)
+        {
+            var team = (req.NamingTeam ?? string.Empty).Trim().ToUpperInvariant();
+            var localPaths = _db.GetAllFiles().Select(f => f.RelativePath).ToList();
+            if (_remote != null)
+                await Naming.RefreshAsync(_remote, _vaultConfig, force: false, ct).ConfigureAwait(false);
+            var catalog = Naming.Current;
+            resp.Naming = catalog;
+            resp.TeamFolders = PdmBridge.Core.Naming.NamingFolders.TeamFolders(_vaultConfig, catalog);
+            resp.NamingSheetUrl = Naming.SheetUrl ?? string.Empty;
+            resp.LocalVaultRoot = _clientSettings.LocalVaultPath;
+
+            try
+            {
+                if (req.Command == IpcCommandType.ReservePartNumber)
+                {
+                    if (_remote == null || _syncEngine == null || _syncEngine.IsOffline)
+                    {
+                        resp.Success = false;
+                        resp.Message = "Parça numarası almak için Drive bağlantısı gerekiyor (çevrimdışı).";
+                        return resp;
+                    }
+                    resp.PartNumber = await PdmBridge.Core.Naming.PartNumbers.ReserveAsync(_remote, _vaultConfig, team, localPaths,
+                        _currentUser.Email, ct).ConfigureAwait(false);
+                }
+                else if (team.Length > 0)
+                {
+                    resp.PartNumber = _remote != null
+                        ? await PdmBridge.Core.Naming.PartNumbers.PeekAsync(_remote, _vaultConfig, team, localPaths, ct).ConfigureAwait(false)
+                        : PdmBridge.Core.Naming.PartNumbers.NextFree(team, localPaths, Array.Empty<string>(), _vaultConfig);
+                }
+                resp.Success = true;
+                resp.Message = catalog.Source;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                PdmLog.Error($"Parça numarası alınamadı ({team}).", ex);
+                resp.Success = false;
+                resp.Message = ex.Message;
+            }
+            return resp;
+        }
         /// <summary>Geçmiş sürümden devam etme ve sürümden yeni dosya oluşturma.</summary>
         public BranchService? BranchService => _branchService;
 
@@ -454,6 +504,41 @@ namespace PdmBridge.Agent
                 return resp;
             }
 
+            if (req.Command == IpcCommandType.GetNamingCatalog || req.Command == IpcCommandType.ReservePartNumber)
+                return await HandleNamingAsync(req, resp, ct).ConfigureAwait(false);
+
+            if (req.Command == IpcCommandType.ResolveMissingReference)
+            {
+                var missing = req.FilePaths.FirstOrDefault() ?? string.Empty;
+                // Yeniden adlandırılan dosyalar: eski ad → FileId kayıtları (Drive ağaç önbelleğinden; ağ çağrısı yok).
+                List<(string OldName, string FileId)>? renames = null;
+                try
+                {
+                    if (_remote != null)
+                        renames = PdmBridge.Core.Naming.FileRename.ReadMarkers(_vaultConfig, await _remote.GetCachedTreeAsync(ct).ConfigureAwait(false)).ToList();
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException))
+                {
+                    PdmLog.Debug("Yeniden adlandırma kayıtları okunamadı: " + ex.Message);
+                }
+                var rel = MissingReferenceResolver.Resolve(missing, _clientSettings.LocalVaultPath, _vaultConfig, _db.GetAllFiles(),
+                    File.Exists, out var reason, renames);
+                if (rel == null)
+                {
+                    PdmLog.Info($"Eksik referans çözülemedi: {missing} ({reason}).");
+                    resp.Success = false;
+                    resp.Message = reason;
+                    return resp;
+                }
+                var vf = _db.GetByRelativePath(rel);
+                if (vf != null)
+                    resp.FileStatuses.Add(MapToStatusDto(vf));
+                PdmLog.Info($"Eksik referans kasada bulundu: {missing} -> {rel}");
+                resp.Success = vf != null;
+                resp.Message = rel;
+                return resp;
+            }
+
             if (req.Command == IpcCommandType.GetVaultLayout)
             {
                 BuildVaultLayout(resp);
@@ -599,6 +684,28 @@ namespace PdmBridge.Agent
                                 physical != null ? new CheckInHistoryExtras { Physical = physical } : null).ConfigureAwait(false);
                             if (!res.IsSuccess) allOk = false;
                             messages.Add($"{Path.GetFileName(rel)}: {res.Message}");
+                            if (res.IsSuccess && req.DescriptionsByFile != null &&
+                                req.DescriptionsByFile.FirstOrDefault(kv => string.Equals(kv.Key, rawPath, StringComparison.OrdinalIgnoreCase))
+                                    is var desc && desc.Key != null)
+                            {
+                                try
+                                {
+                                    await FileDescriptions.SetAsync(_remote, _db, _currentUser, rel!, desc.Value, ct).ConfigureAwait(false);
+                                }
+                                catch (Exception ex) when (!(ex is OperationCanceledException))
+                                {
+                                    PdmLog.Warn($"Açıklama kaydedilemedi: {rel}", ex);
+                                    messages.Add($"{Path.GetFileName(rel)}: açıklama kaydedilemedi ({ex.Message}); Kasa Gezgini'nden tekrar girebilirsiniz.");
+                                }
+                            }
+                            // Teknik resim: eklentinin check-in sırasında ürettiği PDF hazır PDF olarak saklanır (paket / brief
+                            // SOLIDWORKS'ü açmadan kullanır).
+                            if (res.IsSuccess && req.DrawingPdfPathsByFile != null &&
+                                req.DrawingPdfPathsByFile.FirstOrDefault(kv => string.Equals(kv.Key, rawPath, StringComparison.OrdinalIgnoreCase))
+                                    is var pdfKv && pdfKv.Key != null)
+                            {
+                                await StoreCheckInPdfAsync(rel!, pdfKv.Value, ct).ConfigureAwait(false);
+                            }
                             // Drive'daki sürüm siz çalışırken değişmiş: hangisinin kasaya gideceği sorulur.
                             if (res.Outcome == CheckInOutcome.RevisionConflict)
                                 _conflictService?.Register(rel!, "Siz çalışırken Drive'daki sürüm değişmiş.");
@@ -997,6 +1104,41 @@ namespace PdmBridge.Agent
             resp.VaultFiles = files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
+        /// <summary>
+        /// Check-in'i yapılan teknik resmin PDF'ini (eklenti SOLIDWORKS'te açıkken üretti) hazır PDF önbelleğine koyar.
+        /// Anahtar resmin yeni sürümü + gösterdiği modelin kasadaki sürümü; model bu bilgisayarda check-out durumundaysa
+        /// (kasadakinden farklı olabilir) saklanmaz. Hata check-in'i bozmaz. Geçici PDF her durumda silinir.
+        /// </summary>
+        private async Task StoreCheckInPdfAsync(string drawingRel, string pdfPath, CancellationToken ct)
+        {
+            try
+            {
+                if (_remote == null || !File.Exists(pdfPath))
+                    return;
+                var drawing = _db.GetByRelativePath(drawingRel);
+                var manifest = drawing == null ? null : _referenceIndex?.GetManifest(drawing.FileId);
+                if (drawing == null || manifest == null || _referenceIndex == null)
+                    return;
+                var modelRef = DrawingCatalog.DirectModels(manifest, id => _referenceIndex.GetChildren(id)).FirstOrDefault();
+                var model = modelRef == null ? null : _db.GetByFileId(modelRef.FileId);
+                if (model == null || model.Status == LocalSyncStatus.CheckedOutByMe || model.Status == LocalSyncStatus.Conflict)
+                {
+                    PdmLog.Info($"Check-in PDF'i saklanmadı ({drawingRel}): modeli bulunamadı ya da check-out durumunda.");
+                    return;
+                }
+                await DrawingPdfCache.SaveAsync(_remote, _vaultConfig, UI.ProductionPackage.LocalPdfCacheDir,
+                    drawing.FileId, drawing.Version, model.Version, File.ReadAllBytes(pdfPath), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                PdmLog.Warn($"Check-in PDF'i saklanamadı: {drawingRel}", ex);
+            }
+            finally
+            {
+                try { if (File.Exists(pdfPath)) File.Delete(pdfPath); } catch (IOException) { }
+            }
+        }
+
         private IpcFileStatusDto MapToStatusDto(VaultFile vf)
         {
             var full = Path.Combine(_clientSettings.LocalVaultPath, vf.RelativePath.Replace('/', Path.DirectorySeparatorChar));
@@ -1020,7 +1162,8 @@ namespace PdmBridge.Agent
                 IsUpToDate = upToDate,
                 ApprovedBy = vf.ApprovedBy,
                 ApprovedAtUtc = vf.ApprovedAtUtc,
-                SyncStatus = vf.Status
+                SyncStatus = vf.Status,
+                Description = vf.Description
             };
         }
 

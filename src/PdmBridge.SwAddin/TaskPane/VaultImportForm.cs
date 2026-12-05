@@ -97,6 +97,15 @@ namespace PdmBridge.SwAddin.TaskPane
                 DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton
             });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "Hedef ad", FillWeight = 120 });
+            var descCol = new DataGridViewTextBoxColumn
+            {
+                Name = "Description",
+                HeaderText = "Açıklama (isteğe bağlı)",
+                FillWeight = 150,
+                MaxInputLength = FileDescriptions.MaxLength
+            };
+            descCol.HeaderCell.ToolTipText = "Parçanın / montajın ne olduğu, ne işe yaradığı. Zorunlu değil; sonra Kasa Gezgini'nden de değiştirilebilir.";
+            _grid.Columns.Add(descCol);
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Status", HeaderText = "Durum / öneri", ReadOnly = true, FillWeight = 220 });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Source", HeaderText = "Şu anki yeri", ReadOnly = true, FillWeight = 160 });
             _grid.Columns["Status"].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
@@ -146,6 +155,7 @@ namespace PdmBridge.SwAddin.TaskPane
             };
             _btnOk.Click += (_, __) =>
             {
+                _grid.EndEdit(); // Yazılmakta olan açıklama / ad da alınsın
                 VaultImportPlanner.Validate(_plan, _ctx);
                 RefreshRows();
                 if (_plan.HasErrors)
@@ -238,6 +248,13 @@ namespace PdmBridge.SwAddin.TaskPane
                         : (item.Action == ImportAction.Exclude ? "—" : Path.GetFileName(item.FinalRelativePath ?? item.SourceFileName));
                     nameCell.ReadOnly = !editable;
 
+                    // Açıklama yalnızca kasaya yeni giren parça/montajlar için (kasadakilerin açıklaması Kasa Gezgini'nden).
+                    var descCell = row.Cells["Description"];
+                    bool describable = editable && item.Kind != ImportFileKind.Drawing && item.Kind != ImportFileKind.Other;
+                    descCell.Value = describable ? item.Description : string.Empty;
+                    descCell.ReadOnly = !describable;
+                    descCell.Style.BackColor = describable ? Color.Empty : Color.FromArgb(240, 242, 246);
+
                     var issues = item.Issues.Select(i => (i.Severity == ImportIssueSeverity.Error ? "⛔ " : "⚠ ") + i.Message).ToList();
                     row.Cells["Status"].Value = issues.Count > 0
                         ? string.Join("\n", issues)
@@ -313,6 +330,10 @@ namespace PdmBridge.SwAddin.TaskPane
                 case "Name":
                     item.TargetFileName = value.Trim();
                     break;
+
+                case "Description":
+                    item.Description = FileDescriptions.Clean(value);
+                    return; // Doğrulamayı etkilemez; satırları yeniden çizmeye gerek yok.
             }
 
             VaultImportPlanner.Validate(_plan, _ctx);

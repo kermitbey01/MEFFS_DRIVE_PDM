@@ -491,7 +491,55 @@ namespace PdmBridge.Core.Tests
             LastCheckInBy = r.LastCheckInBy,
             ApprovedBy = r.ApprovedBy,
             ApprovedAtUtc = r.ApprovedAtUtc,
-            RejectedFor = r.RejectedFor
+            RejectedFor = r.RejectedFor,
+            Description = r.Description
         };
+
+        public async Task<bool> TryReserveAsync(string relativePath, string owner, CancellationToken ct)
+        {
+            var norm = VaultPathResolver.Normalize(relativePath);
+            lock (_gate)
+            {
+                if (_itemsById.Values.Any(x => !x.IsTrashed && string.Equals(x.RelativePath, norm, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+            }
+            await CreateOrUpdateFileByPathAsync(norm, new MemoryStream(), WorkflowState.Calismada, "00", 1, owner, ct);
+            return true;
+        }
+
+        public Task RenameItemAsync(string fileId, string newName, CancellationToken ct)
+        {
+            lock (_gate)
+            {
+                if (_itemsById.TryGetValue(fileId, out var item))
+                {
+                    var folder = Path.GetDirectoryName(item.RelativePath.Replace('/', Path.DirectorySeparatorChar))?.Replace(Path.DirectorySeparatorChar, '/') ?? string.Empty;
+                    item.Name = newName;
+                    item.RelativePath = string.IsNullOrEmpty(folder) ? newName : folder + "/" + newName;
+                }
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task<RemoteItem> UploadAsGoogleSheetAsync(string folderPath, string name, byte[] xlsx, CancellationToken ct) =>
+            CreateOrUpdateFileByPathAsync(VaultPathResolver.Normalize(folderPath) + "/" + name, new MemoryStream(xlsx),
+                WorkflowState.Calismada, "00", 1, "system", ct);
+
+        public Task<byte[]?> DownloadSpreadsheetAsXlsxAsync(string fileId, CancellationToken ct)
+        {
+            lock (_gate)
+                return Task.FromResult(_contentById.TryGetValue(fileId, out var b) ? b : null);
+        }
+
+        public Task<RemoteItem> UpdateDescriptionAsync(string fileId, string description, CancellationToken ct)
+        {
+            lock (_gate)
+            {
+                if (!_itemsById.TryGetValue(fileId, out var item))
+                    throw new FileNotFoundException(fileId);
+                item.Description = description ?? string.Empty;
+                return Task.FromResult(CloneItem(item));
+            }
+        }
     }
 }

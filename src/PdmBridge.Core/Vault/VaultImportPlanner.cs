@@ -82,6 +82,8 @@ namespace PdmBridge.Core.Vault
         public string TargetFolder { get; set; } = string.Empty;
         /// <summary>Hedef dosya adı. İleride dosya adı oluşturucu burayı dolduracak.</summary>
         public string TargetFileName { get; set; } = string.Empty;
+        /// <summary>Kasaya alınırken girilen açıklama (isteğe bağlı); ilk check-in'de kasaya yazılır.</summary>
+        public string Description { get; set; } = string.Empty;
 
         /// <summary>Dosya zaten kasadaysa kasa köküne göre yolu.</summary>
         public string? InVaultRelativePath { get; set; }
@@ -158,7 +160,7 @@ namespace PdmBridge.Core.Vault
         public IReadOnlyList<ImportPlanItem> CheckInOrder() =>
             Items.Where(i => i.Action == ImportAction.CopyToVault)
                  .OrderByDescending(i => i.Depth)
-                 .ThenBy(i => i.Kind == ImportFileKind.Assembly ? 1 : 0)
+                 .ThenBy(i => i.Kind == ImportFileKind.Drawing ? 2 : i.Kind == ImportFileKind.Assembly ? 1 : 0) // resimler en son
                  .ToList();
 
         public ImportPlanItem? Find(string sourcePath) =>
@@ -182,15 +184,15 @@ namespace PdmBridge.Core.Vault
             @"\Toolbox\"
         };
 
-        // Alt takım klasörlerinin altındaki tür klasörleri (vault.json'daki varsayılan alt klasörler).
-        private static readonly string[] PartFolderNames = { "Parts", "Parcalar", "Parçalar" };
-        private static readonly string[] AssemblyFolderNames = { "Subassemblies", "Assemblies", "Alt_Montajlar", "Montajlar" };
-        private static readonly string[] KindFolderNames =
-            PartFolderNames.Concat(AssemblyFolderNames).Concat(new[] { "MainAssembly", "Drawings", "Teknik_Resimler" }).ToArray();
+        // Alt takım klasörlerinin altındaki tür klasörleri (standart: 01_Parts, 02_Subassemblies, 03_Drawings; eski adlar da tanınır).
+        private static readonly IReadOnlyList<string> PartFolderNames = StandardVaultLayout.PartFolderNames;
+        private static readonly IReadOnlyList<string> AssemblyFolderNames = StandardVaultLayout.AssemblyFolderNames;
+        private static readonly IReadOnlyList<string> DrawingFolderNames = StandardVaultLayout.DrawingFolderNames;
+        private static readonly IReadOnlyList<string> KindFolderNames = StandardVaultLayout.AllKindFolderNames;
 
         /// <summary>
-        /// Montajın klasöründen, alt dosyanın türüne uygun klasörü türetir: "MEF27/Suspension" (ya da
-        /// "MEF27/Suspension/Subassemblies") altındaki bir parça için kasada "MEF27/Suspension/Parts" varsa orası.
+        /// Montajın klasöründen, alt dosyanın türüne uygun klasörü türetir: "MEF27/20_SU_Suspension" (ya da
+        /// "MEF27/20_SU_Suspension/00_Master") altındaki bir parça için kasada "MEF27/20_SU_Suspension/01_Parts" varsa orası.
         /// Uygun tür klasörü yoksa montajın klasörü.
         /// </summary>
         internal static string KindFolder(string baseFolder, ImportFileKind kind, IReadOnlyList<string> folderOptions)
@@ -201,6 +203,7 @@ namespace PdmBridge.Core.Vault
 
             var names = kind == ImportFileKind.Part ? PartFolderNames
                 : kind == ImportFileKind.Assembly ? AssemblyFolderNames
+                : kind == ImportFileKind.Drawing ? DrawingFolderNames
                 : null;
             if (names == null)
                 return norm;
@@ -553,8 +556,11 @@ namespace PdmBridge.Core.Vault
                 .FirstOrDefault();
             if (common != null)
             {
-                item.TargetFolder = common;
-                item.SuggestionReason = "Kasadaki parçalarının çoğu bu klasörde";
+                // Teknik resim: gösterdiği modelin alt takımının Drawings klasörüne (varsa).
+                item.TargetFolder = item.Kind == ImportFileKind.Drawing ? KindFolder(common, item.Kind, plan.FolderOptions) : common;
+                item.SuggestionReason = item.Kind == ImportFileKind.Drawing
+                    ? "Gösterdiği modelin alt takımındaki resim klasörü"
+                    : "Kasadaki parçalarının çoğu bu klasörde";
                 return;
             }
 

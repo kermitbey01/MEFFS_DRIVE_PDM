@@ -1,11 +1,36 @@
 # PDM Drive Bridge — Yönetici ve Klasör Yapısı Kılavuzu
 
+## 0. Standart Klasör Yapısı
+Takımın standart kasa yapısı budur (`MEF27` sezon klasörüdür):
+
+```
+MEF27/
+├─ 00_VH_Vehicle/
+├─ 10_CH_Chassis/                 ┐
+├─ 20_SU_Suspension/              │ her birinde:
+├─ 30_PT_Powertrain_Drivetrain/   │   00_Master/        alt takımın ana montajı, iskelet
+├─ 40_EL_Electronics/             │   01_Parts/         parçalar (.SLDPRT)
+├─ 50_SW_Software/                ┘   02_Subassemblies/ alt montajlar (.SLDASM)
+│                                     03_Drawings/      teknik resimler (.SLDDRW)
+└─ 99_SP_Standard_Parts/
+```
+
+`vault.json`'daki alt takım adları kısadır (`Vehicle`, `Chassis`, `Suspension`, `Powertrain_Drivetrain`, `Electronics`, `Software`, `Standard_Parts`). Rollerde ve filtrelerde bu adlar görünür; klasör adı `folders` alanındadır.
+
+### Eski yapıdan geçiş (dosyaları yeni yerlerine taşıma)
+1. **Ayarlar → Klasör Yapısı** sekmesinde **"📐 Standart Klasör Yapısını Yükle"** düğmesine basın. Metin kutusundaki `vault.json` standart yapıya çevrilir. Kontrolcüler ve isimlendirme kuralları eşleşen alt takıma aktarılır (`Vehicle_Assembly` → `Vehicle`, `Powertrain&Drivetrain` → `Powertrain_Drivetrain`). Henüz Drive'a bir şey yazılmaz.
+2. **"📁 Klasör Yapısını Önizle ve Onaylayarak Oluştur..."** düğmesine basın. Pencerenin altında her dosyanın şu anki ve yeni klasörü listelenir. Dosyalar türüne göre yerleşir: parça → `01_Parts`, montaj → `02_Subassemblies`, resim → `03_Drawings`, eski `MainAssembly` → `00_Master`. `Vehicle` ve `Standard_Parts`'ın alt klasörü yoktur; dosyalar doğrudan alt takım klasörüne gider.
+3. Onaylayınca dosyalar Drive'da **taşınır** (kopyalanmaz). Dosya kimliği, sürüm geçmişi, durum ve revizyon korunur. Eski `_Versiyonlar` arşivi yeni alt takımın `_Versiyonlar` klasörüne taşınır. Boşalan eski klasörler silinir.
+4. **Taşınmayan dosyalar** kırmızıyla gösterilir: check-out durumundaki dosyalar (önce check-in yapılmalı) ve hedefte aynı isimli dosyası olanlar. Bunların eski klasörü silinmez; check-in sonrası işlemi tekrarlayabilirsiniz.
+
+> **Önemli — montaj ve resim bağlantıları:** SOLIDWORKS montajları ve resimleri alt dosyalarının yolunu kendi içlerinde saklar. Parça `Parts`'tan `01_Parts`'a taşınınca montaj / resim ilk açılışta parçayı bulamayabilir. Taşımadan sonra montajı açın. SOLIDWORKS dosyayı sorarsa yeni klasördekini gösterin, ardından montajı check-out → kaydet → check-in yapın.
+
 ## 1. Klasör Yapısını İstediğiniz Zaman Değiştirme (`vault.json`)
 Sistemde hiçbir klasör adı koda sabitlenmemiştir. **Ayarlar & Klasör Yapısı → 2. Klasör Yapısı ve Alt Takımlar (`vault.json`)** sekmesinden istediğiniz zaman:
 
 - **Sezon klasörünü** (`"seasonFolder": "FS2026"` → `"FS2027"`),
-- **Alt takımları ve klasör yollarını** (`Chassis`, `Suspension`, `Powertrain&Drivetrain`, `Electronics`, `Software`, `Vehicle_Assembly`, `Standard_Parts` veya yeni alt takımlar),
-- **Alt takım içindeki varsayılan alt klasörleri** (`defaultSubfolders`: `["Subassemblies", "Parts", "Drawings"]`),
+- **Alt takımları ve klasör yollarını** (`Vehicle`, `Chassis`, `Suspension`, `Powertrain_Drivetrain`, `Electronics`, `Software`, `Standard_Parts` veya yeni alt takımlar),
+- **Alt takım içindeki varsayılan alt klasörleri** (`defaultSubfolders`: `["00_Master", "01_Parts", "02_Subassemblies", "03_Drawings"]`),
 - **Versiyon klasörü adını ve konumunu** (`"versionsFolderName": "_Versiyonlar"`, `"versionPlacement": "PerSubteam"` / `"VaultRoot"` / `"BesideFile"`),
 - **Dosya isimlendirme kurallarını** (`"namingRegex"` ve `"namingDescription"`)
 
@@ -34,31 +59,26 @@ değiştirebilirsiniz.
     "teknik.direktor@gmail.com"
   ],
   "subteams": {
+    "Vehicle": {
+      "folders": ["FS2026/00_VH_Vehicle"],
+      "defaultSubfolders": [],
+      "reviewers": []
+    },
     "Chassis": {
-      "folders": ["FS2026/Chassis"],
-      "defaultSubfolders": ["Subassemblies", "Parts", "Drawings"],
+      "folders": ["FS2026/10_CH_Chassis"],
+      "defaultSubfolders": ["00_Master", "01_Parts", "02_Subassemblies", "03_Drawings"],
       "reviewers": ["chassis.lead@ogrenci.univ.edu.tr"],
       "namingRegex": null,
       "namingDescription": null
     },
     "Suspension": {
-      "folders": ["FS2026/Suspension"],
-      "defaultSubfolders": ["Subassemblies", "Parts", "Drawings"],
+      "folders": ["FS2026/20_SU_Suspension"],
+      "defaultSubfolders": ["00_Master", "01_Parts", "02_Subassemblies", "03_Drawings"],
       "reviewers": ["susp.lead@gmail.com"]
     },
-    "Powertrain&Drivetrain": {
-      "folders": ["FS2026/Powertrain&Drivetrain"],
-      "defaultSubfolders": ["Subassemblies", "Parts", "Drawings"],
-      "reviewers": []
-    },
-    "Electronics": {
-      "folders": ["FS2026/Electronics"],
-      "defaultSubfolders": ["Enclosures", "PCBs", "Harness", "Drawings"],
-      "reviewers": []
-    },
-    "Software": {
-      "folders": ["FS2026/Software"],
-      "defaultSubfolders": ["Models", "Docs"],
+    "Standard_Parts": {
+      "folders": ["FS2026/99_SP_Standard_Parts"],
+      "defaultSubfolders": [],
       "reviewers": []
     }
   }
@@ -71,7 +91,7 @@ değiştirebilirsiniz.
 Uygulama Drive'da kendi başına çalışma klasörü oluşturmaz.
 - **2. Sekmede** bulunan **"📁 Klasör Yapısını Önizle ve Onaylayarak Oluştur..."** düğmesine tıkladığınızda, oluşturulacak bütün klasörler onay kutularıyla listelenir.
 - İstemediğiniz klasörlerin işaretini kaldırabilir, yalnızca onayladığınız klasörlerin oluşturulmasını sağlayabilirsiniz.
-- Ayrıca Windows Gezgini'nde yerel kasa klasörünüzün (`C:\PDMBridge\Kasa\FS2026\Chassis\...`) içine istediğiniz yeni alt klasörü açıp içine dosya koyup Check-in yaptığınızda, uygulama o alt klasörü ve `_Versiyonlar` karşılığını otomatik tanır.
+- Ayrıca Windows Gezgini'nde yerel kasa klasörünüzün (`C:\PDMBridge\Kasa\FS2026\10_CH_Chassis\...`) içine istediğiniz yeni alt klasörü açıp içine dosya koyup Check-in yaptığınızda, uygulama o alt klasörü ve `_Versiyonlar` karşılığını otomatik tanır.
 
 ---
 

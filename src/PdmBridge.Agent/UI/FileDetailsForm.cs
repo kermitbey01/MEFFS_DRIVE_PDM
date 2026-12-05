@@ -86,7 +86,7 @@ namespace PdmBridge.Agent.UI
             MakeButton("SOLIDWORKS'te aç", (_, __) => { if (_file != null) _openInSolidWorks(_file); });
 
             // ── Başlık: önizleme + bilgiler ──────────────────────────────
-            var header = new Panel { Dock = DockStyle.Top, Height = 204, Padding = new Padding(10, 10, 10, 6) };
+            var header = new Panel { Dock = DockStyle.Top, Height = 236, Padding = new Padding(10, 10, 10, 6) };
             _thumb = new PictureBox
             {
                 Dock = DockStyle.Left,
@@ -116,6 +116,7 @@ namespace PdmBridge.Agent.UI
             _info = new EllipsisLabel { Dock = DockStyle.Fill, ForeColor = Color.FromArgb(55, 55, 55) };
             infoPanel.Controls.Add(_info);
             infoPanel.Controls.Add(CreatePhysicalLabel()); // malzeme, ağırlık, ölçüler (parça)
+            infoPanel.Controls.Add(CreateDescriptionLabel()); // başlığın hemen altında (önce eklenen sonra yerleşir)
             infoPanel.Controls.Add(_title);
             header.Controls.Add(infoPanel);
             header.Controls.Add(_thumb);
@@ -193,13 +194,19 @@ namespace PdmBridge.Agent.UI
             _tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(14, 4) };
             _tabs.TabPages.Add(tabUsage);
             _tabs.TabPages.Add(_tabVersions);
+            _tabs.TabPages.Add(BuildDrawingsTab());
             _tabs.TabPages.Add(BuildNotesTab());
+            BuildStructureTab(); // montajlarda UpdateStructureTab ekler
             _tabs.SelectedIndexChanged += (_, __) =>
             {
-                if (_tabs.SelectedTab == _tabVersions)
+                if (_tabs.SelectedTab == _tabStructure)
+                    EnsureStructureLoaded();
+                else if (_tabs.SelectedTab == _tabVersions)
                     _ = EnsureVersionsLoadedAsync();
                 else if (_tabs.SelectedTab == _tabNotes)
                     _ = EnsureNotesLoadedAsync();
+                else if (_tabs.SelectedTab == _tabDrawings)
+                    _ = EnsureDrawingsLoadedAsync();
             };
 
             Controls.Add(_tabs);
@@ -243,6 +250,8 @@ namespace PdmBridge.Agent.UI
             _highlightAfterVersion = highlightAfterVersion;
             _versionsLoadedKey = null;
             _notesLoadedKey = null;
+            _drawingsLoadedKey = null;
+            _structureLoadedKey = null;
             EnsureSubscribed();
             Render(reloadThumbnail: true);
             if (highlightAfterVersion > 0 && _tabs.SelectedTab != _tabVersions)
@@ -372,7 +381,15 @@ namespace PdmBridge.Agent.UI
             if (reloadThumbnail)
                 _ = LoadPhysicalAsync(f);
 
+            UpdateDescription(f);
+            UpdateStructureTab(f);
+            if (_tabs.SelectedTab == _tabStructure)
+                EnsureStructureLoaded();
+
             _tabVersions.Text = f.Version > 0 ? $"Sürümler ({f.Version})" : "Sürümler";
+            UpdateDrawingsTab(f);
+            if (_tabs.SelectedTab == _tabDrawings)
+                _ = EnsureDrawingsLoadedAsync();
             if (_tabs.SelectedTab == _tabVersions)
                 _ = EnsureVersionsLoadedAsync();
             UpdateNotesTabTitle();

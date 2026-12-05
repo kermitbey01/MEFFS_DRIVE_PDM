@@ -21,7 +21,7 @@ namespace PdmBridge.Core.Tests
         private readonly UserIdentity _lead = new UserIdentity { Email = "lead@team.com", DisplayName = "Lider" };
         private readonly UserIdentity _admin = new UserIdentity { Email = "admin@team.com", DisplayName = "Yönetici" };
         private readonly WorkflowEngine _engine;
-        private const string Rel = "FS2026/Chassis/Parts/pim.sldprt";
+        private const string Rel = "FS2026/10_CH_Chassis/Parts/pim.sldprt";
 
         public AdminOverrideTests()
         {
@@ -88,7 +88,7 @@ namespace PdmBridge.Core.Tests
                 ParentVersion = 1,
                 Dependencies =
                 {
-                    new FileReferenceRecord { FileId = "plaka-id", RelativePath = "FS2026/Chassis/Parts/plaka.sldprt", Version = 1 },
+                    new FileReferenceRecord { FileId = "plaka-id", RelativePath = "FS2026/10_CH_Chassis/Parts/plaka.sldprt", Version = 1 },
                     new FileReferenceRecord { FileId = pimId, RelativePath = Rel, Version = 1 }
                 }
             }, CancellationToken.None);
@@ -113,7 +113,7 @@ namespace PdmBridge.Core.Tests
             var approval = hist.Single(h => h.EventType == "StateTransition" && h.ToState == WorkflowState.Onaylandi);
             Assert.False(string.IsNullOrEmpty(checkIn.VersionArchiveFileId));
             Assert.Equal(checkIn.VersionArchiveFileId, approval.VersionArchiveFileId);
-            Assert.Null(await _store.GetFileByRelativePathAsync("FS2026/Chassis/_Versiyonlar/Parts/pim.sldprt/v001_R01/pim.sldprt", CancellationToken.None));
+            Assert.Null(await _store.GetFileByRelativePathAsync("FS2026/10_CH_Chassis/_Versiyonlar/Parts/pim.sldprt/v001_R01/pim.sldprt", CancellationToken.None));
         }
 
         [Fact]
@@ -153,7 +153,7 @@ namespace PdmBridge.Core.Tests
         [Fact]
         public async Task RejectingAPart_AutoRejectsAssembliesWaitingForIt_EvenInAnotherSubteam()
         {
-            const string asmRel = "FS2026/Suspension/Subassemblies/kol.sldasm";
+            const string asmRel = "FS2026/20_SU_Suspension/Subassemblies/kol.sldasm";
             var asmFull = Path.Combine(_dir, asmRel.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(asmFull)!);
             File.WriteAllText(asmFull, "kol");

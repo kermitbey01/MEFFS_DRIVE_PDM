@@ -118,6 +118,8 @@ namespace PdmBridge.Core.Models
         public DateTime? ApprovedAtUtc { get; set; }
         /// <summary>Bkz. <see cref="VaultFile.RejectedFor"/> (Drive appProperties: pdmRejectedFor).</summary>
         public string RejectedFor { get; set; } = string.Empty;
+        /// <summary>Bkz. <see cref="VaultFile.Description"/> (Drive dosya açıklaması).</summary>
+        public string Description { get; set; } = string.Empty;
     }
 
     public sealed class RemoteRevision
@@ -181,6 +183,12 @@ namespace PdmBridge.Core.Models
         /// Gezgin'inde satırda uyarı çıkar. Dosya tekrar kontrole gönderilince temizlenir. Boş: reddedilmiş değil.
         /// </summary>
         public string RejectedFor { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Parçanın/montajın serbest açıklaması (ne işe yaradığı, notlar). Drive'da dosyanın kendi açıklama alanında
+        /// tutulur; SOLIDWORKS'ten check-in / Kasaya Al sırasında ya da Kasa Gezgini'nden değiştirilir. Boş olabilir.
+        /// </summary>
+        public string Description { get; set; } = string.Empty;
 
         public bool IsLocked => !string.IsNullOrWhiteSpace(LockOwnerEmail);
 

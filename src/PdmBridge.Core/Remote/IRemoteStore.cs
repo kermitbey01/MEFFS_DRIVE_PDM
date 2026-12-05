@@ -67,6 +67,9 @@ namespace PdmBridge.Core.Remote
             CancellationToken ct,
             string? rejectedFor = null);
 
+        /// <summary>Dosyanın açıklamasını (Drive dosya açıklaması) değiştirir; içerik ve PDM bilgileri değişmez.</summary>
+        Task<RemoteItem> UpdateDescriptionAsync(string fileId, string description, CancellationToken ct);
+
         Task<IReadOnlyList<LockRecord>> ListLocksAsync(string fileId, CancellationToken ct);
         Task<IReadOnlyList<LockRecord>> ListAllLocksAsync(CancellationToken ct);
         Task<LockRecord> CreateLockAsync(string fileId, string relativePath, UserIdentity who, CancellationToken ct);
@@ -80,6 +83,21 @@ namespace PdmBridge.Core.Remote
 
         Task RegisterUserAsync(UserIdentity user, CancellationToken ct);
         Task<IReadOnlyList<RegisteredUserRecord>> ListRegisteredUsersAsync(CancellationToken ct);
+
+        /// <summary>
+        /// Bu yolda boş bir işaret dosyası oluşturarak rezerve eder (parça numarası). Aynı adla başka biri de oluşturduysa
+        /// ilk oluşturan kazanır; kaybeden kendi dosyasını siler ve false alır.
+        /// </summary>
+        Task<bool> TryReserveAsync(string relativePath, string owner, CancellationToken ct);
+
+        /// <summary>Dosyanın adını değiştirir (klasörü ve FileId'si aynı kalır).</summary>
+        Task RenameItemAsync(string fileId, string newName, CancellationToken ct);
+
+        /// <summary>Bir xlsx'i kasada Google Sheet'e dönüştürerek yükler (aynı adlı varsa yeni kopya oluşturur).</summary>
+        Task<RemoteItem> UploadAsGoogleSheetAsync(string folderPath, string name, byte[] xlsx, CancellationToken ct);
+
+        /// <summary>Google Sheet'i xlsx olarak indirir (xlsx dosyasıysa olduğu gibi). Bilinmeyen dosyada null.</summary>
+        Task<byte[]?> DownloadSpreadsheetAsXlsxAsync(string fileId, CancellationToken ct);
 
         Task<bool> DeleteFolderIfEmptyAsync(string folderFileId, CancellationToken ct);
         Task MoveItemToFolderAsync(string fileId, string newParentFolderPath, CancellationToken ct);

@@ -21,6 +21,8 @@ namespace PdmBridge.SwAddin
         private int _addinCookie;
         private TaskpaneView? _taskpaneView;
         private VaultTaskPaneControl? _taskPaneControl;
+        private Events.MissingReferenceHandler? _missingRefs;
+        private Events.NewDocumentNaming? _newDocNaming;
 
         /// <summary>
         /// Eklenti SOLIDWORKS sürecinin içinde çalışır; SLDWORKS.exe'nin yapılandırması bizim bağımlılıklarımız için sürüm
@@ -85,6 +87,26 @@ namespace PdmBridge.SwAddin
                 PdmLog.Error("SOLIDWORKS görev paneli oluşturulamadı.", ex);
             }
 
+            try
+            {
+                // Kasada taşınan parçaları montaj/resim açılırken sormadan bul.
+                _missingRefs = new Events.MissingReferenceHandler(ThisSW);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error("Eksik referans olayına bağlanılamadı (taşınan parçalar SOLIDWORKS'te sorulacak).", ex);
+            }
+
+            try
+            {
+                // Yeni parça/montaj ilk kez kaydedilirken parça adı seçim ekranı.
+                _newDocNaming = new Events.NewDocumentNaming(ThisSW);
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error("Yeni belge isimlendirme olayına bağlanılamadı (SOLIDWORKS'ün kendi kaydet penceresi kullanılacak).", ex);
+            }
+
             return true;
         }
 
@@ -92,6 +114,10 @@ namespace PdmBridge.SwAddin
         {
             try
             {
+                _newDocNaming?.Dispose();
+                _newDocNaming = null;
+                _missingRefs?.Dispose();
+                _missingRefs = null;
                 _taskPaneControl?.Detach();
                 _taskPaneControl?.Dispose();
                 _taskPaneControl = null;

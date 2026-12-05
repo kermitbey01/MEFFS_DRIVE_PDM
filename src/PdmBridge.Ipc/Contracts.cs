@@ -22,7 +22,16 @@ namespace PdmBridge.Ipc
         /// Montajların son check-in'de kaydedilen referansları (alt montajlar dahil, tüm seviyeler).
         /// FileStatuses'ta referans verilen kasa dosyalarının durumu döner; montajların kendisi dönmez.
         /// </summary>
-        GetReferences = 11
+        GetReferences = 11,
+        /// <summary>
+        /// SOLIDWORKS bir referansı kayıtlı yolunda bulamadı (FilePaths[0]: aranan tam yol). Dosya kasada taşındıysa yeni
+        /// yeri FileStatuses[0].FullLocalPath'te döner; bulunamazsa Success=false (çevrimdışı da çalışır).
+        /// </summary>
+        ResolveMissingReference = 12,
+        /// <summary>İsimlendirme listeleri (NamingCatalog), takım klasörleri ve NamingTeam verildiyse o takımın sıradaki numarası (tahmini).</summary>
+        GetNamingCatalog = 13,
+        /// <summary>NamingTeam için sıradaki parça numarasını Drive'da rezerve eder (PartNumber).</summary>
+        ReservePartNumber = 14
     }
 
     public sealed class IpcRequest
@@ -48,6 +57,21 @@ namespace PdmBridge.Ipc
         /// </summary>
         public Dictionary<string, PartPhysicalProperties> PhysicalPropertiesByFile { get; set; } = new Dictionary<string, PartPhysicalProperties>();
         public string Comment { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Check-in: dosya başına açıklama (anahtar: FilePaths'teki yol). Listede olmayan dosyanın açıklaması değişmez;
+        /// boş metin açıklamayı siler. Check-in başarılı olunca kasaya yazılır.
+        /// </summary>
+        public Dictionary<string, string> DescriptionsByFile { get; set; } = new Dictionary<string, string>();
+
+        /// <summary>
+        /// Check-in: teknik resimlerin eklentinin o an ürettiği PDF'leri (resim yolu → geçici PDF dosyası). Check-in başarılı
+        /// olunca hazır PDF olarak saklanır; üretim paketi / brief SOLIDWORKS'ü açmadan kullanır. Geçici dosyayı Agent siler.
+        /// </summary>
+        public Dictionary<string, string> DrawingPdfPathsByFile { get; set; } = new Dictionary<string, string>();
+
+        /// <summary>GetNamingCatalog / ReservePartNumber: takım kodu (ör. "SU").</summary>
+        public string NamingTeam { get; set; } = string.Empty;
         public WorkflowAction TransitionAction { get; set; }
     }
 
@@ -68,6 +92,8 @@ namespace PdmBridge.Ipc
         public string ApprovedBy { get; set; } = string.Empty;
         public DateTime? ApprovedAtUtc { get; set; }
         public LocalSyncStatus SyncStatus { get; set; }
+        /// <summary>Parçanın/montajın kasadaki açıklaması (boş olabilir).</summary>
+        public string Description { get; set; } = string.Empty;
     }
 
     public sealed class IpcResponse
@@ -84,6 +110,15 @@ namespace PdmBridge.Ipc
         public List<string> VaultFolders { get; set; } = new List<string>();
         /// <summary>GetVaultLayout: kasadaki dosyalar (kasa köküne göre, "/" ile).</summary>
         public List<string> VaultFiles { get; set; } = new List<string>();
+
+        /// <summary>GetNamingCatalog: isimlendirme listeleri.</summary>
+        public PdmBridge.Core.Naming.NamingCatalog? Naming { get; set; }
+        /// <summary>GetNamingCatalog: takım kodu → kasadaki takım klasörü (göreli).</summary>
+        public Dictionary<string, string> TeamFolders { get; set; } = new Dictionary<string, string>();
+        /// <summary>Listenin Google Sheet adresi (düzenlemek için); yoksa boş.</summary>
+        public string NamingSheetUrl { get; set; } = string.Empty;
+        /// <summary>GetNamingCatalog (NamingTeam verildiyse, tahmini) / ReservePartNumber (kesin): parça numarası; 0 = yok.</summary>
+        public int PartNumber { get; set; }
     }
 
     public static class IpcPipeNames

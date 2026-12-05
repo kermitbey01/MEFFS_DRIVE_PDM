@@ -492,7 +492,8 @@ namespace PdmBridge.SwAddin.TaskPane
             if (string.IsNullOrWhiteSpace(activePath))
                 return;
 
-            var targets = GetTargetStatuses().Select(t => t.FullLocalPath).ToList();
+            var targetStatuses = GetTargetStatuses();
+            var targets = targetStatuses.Select(t => t.FullLocalPath).ToList();
 
             // Her dosyanın kendi referansları: "Kullanıldığı montajlar" listesi bunlardan kurulur. Montajın listesini
             // seçili parçalara da yazmak, parçaları birbirinin içinde kullanılıyor gibi gösterirdi.
@@ -512,13 +513,26 @@ namespace PdmBridge.SwAddin.TaskPane
                     physicalByFile[t] = physical;
             }
 
-            string? comment = PromptForText(
-                "PDM Bridge — Check-in (Sürüm Yükle)",
-                "Yapılan değişikliği kısaca açıklayın:",
-                "SOLIDWORKS üzerinden check-in");
+            // Sürüm notu + parça/montaj açıklaması (açıklama kasadaki haliyle dolu gelir, zorunlu değil).
+            string comment;
+            Dictionary<string, string> descriptions;
+            using (var prompt = new CheckInPromptForm(targetStatuses, "SOLIDWORKS üzerinden check-in"))
+            {
+                if (prompt.ShowDialog() != DialogResult.OK)
+                    return;
+                comment = prompt.Comment;
+                descriptions = prompt.ChangedDescriptions;
+            }
 
-            if (comment == null)
-                return;
+            // Açık teknik resimlerin PDF'i şimdi (SOLIDWORKS zaten açıkken ~1 sn) üretilir: üretim paketi / brief bunu
+            // kullanır, sonradan SOLIDWORKS'ü açmak gerekmez.
+            var drawingPdfs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in targets.Where(p => string.Equals(Path.GetExtension(p), ".slddrw", StringComparison.OrdinalIgnoreCase)))
+            {
+                var pdf = Path.Combine(Path.GetTempPath(), "PdmBridgeCheckIn_" + Guid.NewGuid().ToString("N") + ".pdf");
+                if (SwHostHelper.ExportOpenDrawingPdf(_swAppObj, t, pdf))
+                    drawingPdfs[t] = pdf;
+            }
 
             var resp = await _pipeClient.SendAsync(new IpcRequest
             {
@@ -527,8 +541,14 @@ namespace PdmBridge.SwAddin.TaskPane
                 ReferencePathsByFile = depsByFile,
                 ReferenceQuantitiesByFile = qtyByFile,
                 PhysicalPropertiesByFile = physicalByFile,
-                Comment = comment
+                Comment = comment,
+                DescriptionsByFile = descriptions,
+                DrawingPdfPathsByFile = drawingPdfs
             });
+            foreach (var p in drawingPdfs.Values) // check-in başarısızsa Agent dokunmadı: geçici dosya kalmasın
+            {
+                try { if (File.Exists(p)) File.Delete(p); } catch (IOException) { }
+            }
 
             if (resp.Success)
             {
@@ -673,15 +693,15 @@ namespace PdmBridge.SwAddin.TaskPane
             var activePath = SwHostHelper.GetActiveDocumentPath(_swAppObj);
             if (string.IsNullOrWhiteSpace(activePath))
             {
-                MessageBox.Show("Önce kasaya almak istediğiniz montajı ya da parçayı açın (ve en az bir kez kaydedin).", title,
+                MessageBox.Show("Önce kasaya almak istediğiniz montajı, parçayı ya da teknik resmi açın (ve en az bir kez kaydedin).", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
             var kind = VaultImportPlanner.KindOf(activePath!);
-            if (kind != ImportFileKind.Assembly && kind != ImportFileKind.Part)
+            if (kind != ImportFileKind.Assembly && kind != ImportFileKind.Part && kind != ImportFileKind.Drawing)
             {
-                MessageBox.Show("Kasaya Al şimdilik montaj ve parçalar için çalışır (teknik resimler sonraki adımda).", title,
+                MessageBox.Show("Kasaya Al montaj, parça ve teknik resimler (.SLDDRW) için çalışır.", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -849,7 +869,10 @@ namespace PdmBridge.SwAddin.TaskPane
                     ReferencePaths = refs,
                     ReferenceQuantitiesByFile = quantities,
                     PhysicalPropertiesByFile = physicals,
-                    Comment = $"Kasaya alındı ({top})"
+                    Comment = $"Kasaya alındı ({top})",
+                    DescriptionsByFile = string.IsNullOrEmpty(item.Description)
+                        ? new Dictionary<string, string>()
+                        : new Dictionary<string, string> { [full] = item.Description }
                 });
 
                 if (resp.Success)

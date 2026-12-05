@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using PdmBridge.Core.Models;
@@ -65,59 +66,24 @@ namespace PdmBridge.Core.Vault
                 SeasonFolder = season
             };
 
-            string Prefix(string name) =>
-                string.IsNullOrWhiteSpace(season) ? name : $"{season.Trim('/')}/{name}";
-
-            cfg.Subteams["Chassis"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Chassis") },
-                DefaultSubfolders = new List<string> { "Subassemblies", "Parts", "Drawings" }
-            };
-            cfg.Subteams["Suspension"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Suspension") },
-                DefaultSubfolders = new List<string> { "Subassemblies", "Parts", "Drawings" }
-            };
-            cfg.Subteams["Powertrain&Drivetrain"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Powertrain&Drivetrain") },
-                DefaultSubfolders = new List<string> { "Subassemblies", "Parts", "Drawings" }
-            };
-            cfg.Subteams["Electronics"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Electronics") },
-                DefaultSubfolders = new List<string> { "Enclosures", "PCBs", "Harness", "Drawings" }
-            };
-            cfg.Subteams["Software"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Software") },
-                DefaultSubfolders = new List<string> { "Models", "Docs" }
-            };
-            cfg.Subteams["Vehicle_Assembly"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Vehicle_Assembly") },
-                DefaultSubfolders = new List<string> { "MainAssembly", "Drawings" }
-            };
-            cfg.Subteams["Standard_Parts"] = new SubteamConfig
-            {
-                Folders = new List<string> { Prefix("Standard_Parts") },
-                DefaultSubfolders = new List<string> { "Fasteners", "Bearings", "Connectors" }
-            };
+            // Standart yapı: 00_VH_Vehicle, 10_CH_Chassis/{00_Master,01_Parts,02_Subassemblies,03_Drawings}, ... 99_SP_Standard_Parts
+            foreach (var def in StandardVaultLayout.Subteams)
+                cfg.Subteams[def.Key] = StandardVaultLayout.CreateSubteamConfig(def, season);
 
             return cfg;
         }
 
+        /// <summary>Sezon klasörünü değiştirir; alt takım klasörlerinin adları (ör. 10_CH_Chassis) korunur.</summary>
         public void ChangeSeasonFolder(string newSeason)
         {
             var cleanSeason = (newSeason ?? string.Empty).Replace('\\', '/').Trim('/');
             SeasonFolder = cleanSeason;
 
-            string Prefix(string name) =>
-                string.IsNullOrWhiteSpace(cleanSeason) ? name : $"{cleanSeason}/{name}";
-
             foreach (var kv in Subteams)
             {
-                kv.Value.Folders = new List<string> { Prefix(kv.Key) };
+                var first = kv.Value.Folders.FirstOrDefault(f => !string.IsNullOrWhiteSpace(f));
+                var name = first != null ? StandardVaultLayout.LastSegment(first) : kv.Key;
+                kv.Value.Folders = new List<string> { StandardVaultLayout.SeasonPrefixed(cleanSeason, name) };
             }
         }
 

@@ -843,7 +843,9 @@ namespace PdmBridge.Agent.UI
             var seasonPanel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 40,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true,
                 Padding = new Padding(8, 6, 8, 6)
             };
             seasonPanel.Controls.Add(new Label
@@ -878,8 +880,116 @@ namespace PdmBridge.Agent.UI
                     MessageBox.Show(this, ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             };
+            var btnStandardLayout = new Button
+            {
+                Text = "📐 Standart Klasör Yapısını Yükle",
+                AutoSize = true
+            };
+            HoverTips.SetStatic(btnStandardLayout,
+                "Alt takımları standart yapıya çevirir: 00_VH_Vehicle, 10_CH_Chassis, 20_SU_Suspension, " +
+                "30_PT_Powertrain_Drivetrain, 40_EL_Electronics, 50_SW_Software (her biri 00_Master, 01_Parts, " +
+                "02_Subassemblies, 03_Drawings) ve 99_SP_Standard_Parts. Kontrolcüler ve isimlendirme kuralları aktarılır. " +
+                "Sadece aşağıdaki metni değiştirir; uygulamak için 'Klasör Yapısını Önizle ve Onaylayarak Oluştur'a basın.");
+            btnStandardLayout.Click += (_, __) =>
+            {
+                if (!IsCurrentUserOrBootstrapAdmin())
+                    return;
+                try
+                {
+                    var cfg = VaultConfig.FromJson(_txtVaultJson.Text);
+                    if (!string.IsNullOrWhiteSpace(txtQuickSeason.Text))
+                        cfg.SeasonFolder = txtQuickSeason.Text.Trim().Replace('\\', '/').Trim('/');
+                    StandardVaultLayout.ApplyTo(cfg);
+                    _txtVaultJson.Text = cfg.ToJson();
+                    MessageBox.Show(this,
+                        "Standart klasör yapısı aşağıdaki vault.json metnine yüklendi (henüz Drive'a yazılmadı).\n\n" +
+                        "Mevcut dosyaları yeni yerlerine taşımak için '📁 Klasör Yapısını Önizle ve Onaylayarak Oluştur...' " +
+                        "butonuna basın; hangi dosyanın nereye gideceğini onaydan önce gösterir.",
+                        "Standart Yapı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Error(ex);
+                    MessageBox.Show(this, ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+
+            // Parça isimlendirme listesi (Google Sheet): yönetici şablonu yükler, herkes açıp düzenleyebilir.
+            var btnNamingUpload = new Button { Text = "📋 İsimlendirme Listesini Yükle (Google Sheet)…", AutoSize = true };
+            HoverTips.SetStatic(btnNamingUpload,
+                "İsimlendirme şablonunu (xlsx: Takımlar, Alt Sistemler, Türler sayfaları) kasaya Google Sheet olarak yükler. " +
+                "Yön belirteçleri için \"Yönler\" sayfası yoksa eklenir. Sheet'e eklenen satırlar birkaç dakika içinde herkesin " +
+                "parça adı seçim ekranına gelir. Düzenleme yetkisini Drive'dan verin.");
+            btnNamingUpload.Click += async (_, __) =>
+            {
+                if (!IsCurrentUserOrBootstrapAdmin())
+                    return;
+                var remote = _runtime.Remote;
+                if (remote == null)
+                {
+                    MessageBox.Show(this, "Önce Drive bağlantısını kurun.", "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                using var open = new OpenFileDialog
+                {
+                    Title = "İsimlendirme şablonunu seçin",
+                    Filter = "Excel çalışma kitabı (*.xlsx)|*.xlsx",
+                    InitialDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
+                };
+                if (open.ShowDialog(this) != DialogResult.OK)
+                    return;
+                if (_runtime.Naming.SheetUrl != null &&
+                    MessageBox.Show(this, "Kasada zaten bir isimlendirme listesi var. Yeni yüklenen liste onun yerine geçer (eskisi Drive'da kalır, " +
+                                          "elle silebilirsiniz). Devam edilsin mi?", "İsimlendirme Listesi",
+                        MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+                    return;
+                UseWaitCursor = true;
+                try
+                {
+                    byte[] bytes;
+                    using (var fs = new FileStream(open.FileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) // Excel'de açıkken de
+                    using (var ms = new MemoryStream())
+                    {
+                        fs.CopyTo(ms);
+                        bytes = ms.ToArray();
+                    }
+                    var url = await _runtime.Naming.UploadTemplateAsync(remote, _runtime.VaultConfig, bytes, System.Threading.CancellationToken.None);
+                    var c = _runtime.Naming.Current;
+                    if (MessageBox.Show(this,
+                            $"Liste Google Sheet olarak yüklendi: {c.Teams.Count} takım, {c.Subsystems.Count} alt sistem, {c.Types.Count} tür, " +
+                            $"{c.Directions.Count} yön.\n\nEkibin düzenleyebilmesi için Sheet'i Drive'da paylaşın (kasanın paylaşımı yeterliyse ek bir şey gerekmez).\n\n" +
+                            "Sheet şimdi açılsın mı?", "İsimlendirme Listesi", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Error("İsimlendirme listesi yüklenemedi.", ex);
+                    MessageBox.Show(this, "Yüklenemedi:\n" + ex.Message, "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                finally
+                {
+                    UseWaitCursor = false;
+                }
+            };
+            var btnNamingOpen = new Button { Text = "Listeyi Aç", AutoSize = true };
+            HoverTips.SetStatic(btnNamingOpen, "Parça isimlendirme listesini (Google Sheet) tarayıcıda açar.");
+            btnNamingOpen.Click += (_, __) =>
+            {
+                var url = _runtime.Naming.SheetUrl;
+                if (url == null)
+                {
+                    MessageBox.Show(this, "Kasada henüz isimlendirme listesi yok; yönetici \"İsimlendirme Listesini Yükle\" ile yükleyebilir. " +
+                                          "O zamana kadar yerleşik liste kullanılır.", "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            };
+
             seasonPanel.Controls.Add(txtQuickSeason);
             seasonPanel.Controls.Add(btnApplySeason);
+            seasonPanel.Controls.Add(btnStandardLayout);
+            seasonPanel.Controls.Add(btnNamingUpload);
+            seasonPanel.Controls.Add(btnNamingOpen);
 
             tabVault.Controls.Add(_txtVaultJson);
             tabVault.Controls.Add(bottomVaultBar);
@@ -1599,6 +1709,25 @@ namespace PdmBridge.Agent.UI
             {
                 cfg = VaultConfig.FromJson(_txtVaultJson.Text);
                 EnsureCurrentUserInAdminsIfEmpty(cfg);
+
+                // vault.json hâlâ eski yapıdaysa önizleme eski klasörleri "zaten var" diye gösterir ve hiçbir şey
+                // taşınmaz. Standart yapıya geçişi burada öner.
+                var missing = StandardVaultLayout.MissingStandardFolders(cfg);
+                if (missing.Count > 0)
+                {
+                    var answer = MessageBox.Show(this,
+                        "vault.json standart klasör yapısında değil. Eksik alt takım klasörleri:\n\n  " +
+                        string.Join("\n  ", missing) + "\n\n" +
+                        "Standart yapıya (00_VH_Vehicle, 10_CH_Chassis ... 99_SP_Standard_Parts) geçilsin ve mevcut dosyalar " +
+                        "yeni yerlerine taşınsın mı? Bir sonraki pencerede taşınacak dosyaları görüp onaylayacaksınız.\n\n" +
+                        "Evet: standart yapıya geç  •  Hayır: vault.json'ı olduğu gibi kullan",
+                        "Standart Klasör Yapısı", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                    if (answer == DialogResult.Cancel)
+                        return;
+                    if (answer == DialogResult.Yes)
+                        StandardVaultLayout.ApplyTo(cfg);
+                }
+
                 _txtVaultJson.Text = cfg.ToJson();
             }
             catch (Exception ex)
@@ -1609,10 +1738,15 @@ namespace PdmBridge.Agent.UI
             }
 
             var migrationPlan = await _runtime.VaultSetup.AnalyzeFolderMigrationAsync(cfg, includeDefaultSubfolders: true, CancellationToken.None);
+            var moves = migrationPlan.FilesToRelocateFromOldFolders;
+            var workMoves = moves.Where(m => !m.IsVersionArchive).OrderBy(m => m.CurrentRelativePath, StringComparer.OrdinalIgnoreCase).ToList();
+            int archiveMoves = moves.Count(m => m.IsVersionArchive && m.WillMove);
+            int skipped = moves.Count(m => !m.WillMove);
+
             using var previewDlg = new Form
             {
                 Text = "Klasör Yapısını Güncelle ve Eski Klasörleri Güvenle Temizle",
-                Size = new Size(650, 560),
+                Size = new Size(900, 680),
                 StartPosition = FormStartPosition.CenterParent
             };
 
@@ -1621,9 +1755,10 @@ namespace PdmBridge.Agent.UI
                 Dock = DockStyle.Top,
                 Height = 52,
                 Padding = new Padding(8),
-                Text = $"Yeni yapıdaki klasörler ({migrationPlan.FoldersToCreate.Count} adet) aşağıda listelenmiştir.\n" +
+                Text = $"Yeni yapıdaki klasörler ({migrationPlan.FoldersToCreate.Count} adet) üstte, taşınacak dosyalar altta listelenmiştir.\n" +
                        $"Eski yapıdan kalan boş klasör: {migrationPlan.EmptyOldFoldersToDelete.Count} adet | " +
-                       $"Eski yapıda içinde dosya bulunan klasör: {migrationPlan.NonEmptyOldFolders.Count} adet ({migrationPlan.FilesToRelocateFromOldFolders.Count} dosya)."
+                       $"Taşınacak dosya: {workMoves.Count(m => m.WillMove)} (+{archiveMoves} sürüm arşivi kopyası)" +
+                       (skipped > 0 ? $" | TAŞINMAYACAK: {skipped}" : "")
             };
 
             var clb = new CheckedListBox
@@ -1633,6 +1768,41 @@ namespace PdmBridge.Agent.UI
             };
             foreach (var f in migrationPlan.FoldersToCreate)
                 clb.Items.Add(f, true);
+
+            var movesView = new ListView
+            {
+                Dock = DockStyle.Fill,
+                View = View.Details,
+                FullRowSelect = true,
+                HeaderStyle = ColumnHeaderStyle.Nonclickable
+            };
+            movesView.Columns.Add("Dosya", 200);
+            movesView.Columns.Add("Şu anki klasör", 260);
+            movesView.Columns.Add("Yeni klasör", 360);
+            foreach (var m in workMoves.Concat(moves.Where(x => x.IsVersionArchive && !x.WillMove)))
+            {
+                var row = new ListViewItem(new[]
+                {
+                    Path.GetFileName(m.CurrentRelativePath),
+                    Path.GetDirectoryName(m.CurrentRelativePath)?.Replace('\\', '/') ?? string.Empty,
+                    m.WillMove ? m.TargetFolderRelativePath : "TAŞINMAYACAK: " + m.SkipReason
+                });
+                if (!m.WillMove)
+                    row.ForeColor = Color.Firebrick;
+                movesView.Items.Add(row);
+            }
+            if (moves.Count == 0)
+                movesView.Items.Add(new ListViewItem(new[] { "(taşınacak dosya yok)", "", "" }));
+
+            var split = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Horizontal
+            };
+            // Boyut belli olmadan SplitterDistance atanırsa aralık dışı hatası verebilir.
+            previewDlg.Shown += (_, __) => split.SplitterDistance = Math.Max(80, split.Height * 2 / 5);
+            split.Panel1.Controls.Add(clb);
+            split.Panel2.Controls.Add(movesView);
 
             var pnlOptions = new Panel { Dock = DockStyle.Bottom, Height = 92, Padding = new Padding(8, 4, 8, 4) };
             var chkAutoBackup = new CheckBox
@@ -1644,7 +1814,7 @@ namespace PdmBridge.Agent.UI
             };
             var chkRelocateFiles = new CheckBox
             {
-                Text = $"📦 Eski klasörlerde dosya varsa ({migrationPlan.FilesToRelocateFromOldFolders.Count} dosya) silmeden yeni klasör yapısına güvenle taşı",
+                Text = $"📦 Eski klasörlerdeki dosyaları ({moves.Count(m => m.WillMove)} dosya) silmeden yeni klasör yapısına taşı (sürüm geçmişi korunur)",
                 Checked = true,
                 Location = new Point(8, 32),
                 AutoSize = true
@@ -1663,7 +1833,7 @@ namespace PdmBridge.Agent.UI
             var btnApprove = new Button { Text = "Onayla ve Uygula", DialogResult = DialogResult.OK, AutoSize = true };
             pnlBottom.Controls.AddRange(new Control[] { btnCancel, btnApprove });
 
-            previewDlg.Controls.Add(clb);
+            previewDlg.Controls.Add(split);
             previewDlg.Controls.Add(pnlOptions);
             previewDlg.Controls.Add(pnlBottom);
             previewDlg.Controls.Add(lbl);
@@ -1672,11 +1842,39 @@ namespace PdmBridge.Agent.UI
                 return;
 
             var approved = clb.CheckedItems.Cast<string>().ToList();
+
+            // İşlem Drive'da klasör başına birkaç saniye sürebilir (toplam birkaç dakika): ilerlemeyi göster, pencereyi kilitle.
+            var progressLabel = new Label { Dock = DockStyle.Fill, Padding = new Padding(10), Text = "Başlatılıyor..." };
+            var progressForm = new Form
+            {
+                Text = "Klasör yapısı uygulanıyor — lütfen bekleyin",
+                Size = new Size(620, 150),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                ControlBox = false,
+                ShowInTaskbar = false
+            };
+            progressForm.Controls.Add(progressLabel);
+            progressForm.Controls.Add(new ProgressBar { Dock = DockStyle.Bottom, Height = 22, Style = ProgressBarStyle.Marquee });
+            var progress = new Progress<string>(m =>
+            {
+                PdmLog.Debug("Klasör yapısı: " + m);
+                if (!progressLabel.IsDisposed)
+                    progressLabel.Text = m;
+            });
+            IProgress<string> report = progress;
+            Enabled = false;
+            UseWaitCursor = true;
+            progressForm.Show(this);
+            progressForm.Left = Left + (Width - progressForm.Width) / 2;
+            progressForm.Top = Top + (Height - progressForm.Height) / 2;
+
             try
             {
                 string backupInfo = string.Empty;
                 if (chkAutoBackup.Checked && _runtime.BackupService != null)
                 {
+                    report.Report("Yedek alınıyor (sürüm arşivi dahil, Drive'dan indirilebilir)...");
                     var bRes = await _runtime.BackupService.CreateFullBackupZipAsync(
                         _runtime.ClientSettings.LocalBackupFolderPath,
                         _runtime.VaultConfig,
@@ -1693,17 +1891,21 @@ namespace PdmBridge.Agent.UI
                     cleanEmptyOldFolders: chkCleanEmptyOld.Checked,
                     relocateFilesFromOldFolders: chkRelocateFiles.Checked,
                     _runtime.ClientSettings.LocalVaultPath,
-                    CancellationToken.None);
+                    CancellationToken.None,
+                    progress);
 
+                report.Report("Yerel kasa güncelleniyor (taşınan dosyalar yeni klasörlerine iniyor)...");
                 _runtime.ApplyUpdatedSettings(_runtime.ClientSettings, cfg);
                 if (_runtime.SyncEngine != null)
                     await _runtime.SyncEngine.RunFullSyncAsync(CancellationToken.None);
 
+                CloseProgress();
                 MessageBox.Show(
-                    this,
+                    IsDisposed ? null : this,
                     $"Klasör yapısı başarıyla güncellendi!\n\n" +
                     $"• Oluşturulan/Doğrulanan Klasör: {migRes.CreatedFoldersCount}\n" +
                     $"• Yeni Yapıya Güvenle Taşınan Dosya: {migRes.RelocatedFilesCount}\n" +
+                    (migRes.SkippedFilesCount > 0 ? $"• Taşınmayan Dosya (check-out / ad çakışması): {migRes.SkippedFilesCount}\n" : "") +
                     $"• Temizlenen Eski Boş Klasör: {migRes.DeletedEmptyFoldersCount}\n" +
                     $"• İçinde Dosya Olduğu İçin Korunan Klasör: {migRes.ProtectedNonEmptyFoldersCount}" +
                     backupInfo,
@@ -1714,7 +1916,28 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Klasör oluşturma/güncelleme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                CloseProgress();
+                MessageBox.Show(IsDisposed ? null : this, $"Klasör oluşturma/güncelleme hatası: {ex.Message}\n\n" +
+                                      "İşlemi tekrar başlatabilirsiniz; tamamlanan adımlar yeniden yapılmaz.",
+                    "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                CloseProgress();
+            }
+
+            void CloseProgress()
+            {
+                if (!progressForm.IsDisposed)
+                {
+                    progressForm.Close();
+                    progressForm.Dispose();
+                }
+                if (!IsDisposed)
+                {
+                    UseWaitCursor = false;
+                    Enabled = true;
+                }
             }
         }
 

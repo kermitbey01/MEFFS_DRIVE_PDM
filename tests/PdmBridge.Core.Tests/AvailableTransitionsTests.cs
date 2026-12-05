@@ -18,7 +18,7 @@ namespace PdmBridge.Core.Tests
             return cfg;
         }
 
-        private static List<VaultFile> Files(WorkflowState state, string subteam = "Chassis") =>
+        private static List<VaultFile> Files(WorkflowState state, string subteam = "10_CH_Chassis") =>
             new List<VaultFile> { new VaultFile { FileId = "1", RelativePath = $"FS2026/{subteam}/Parts/pim.sldprt", State = state } };
 
         [Fact]
@@ -35,7 +35,7 @@ namespace PdmBridge.Core.Tests
             var cfg = Config();
             Assert.Equal(new[] { WorkflowAction.Approve, WorkflowAction.Reject }, AvailableTransitions.For(Files(WorkflowState.Kontrolde), cfg, Lead));
             Assert.Equal(new[] { WorkflowAction.StartNewRevision }, AvailableTransitions.For(Files(WorkflowState.Onaylandi), cfg, Lead));
-            Assert.Empty(AvailableTransitions.For(Files(WorkflowState.Kontrolde, "Suspension"), cfg, Lead)); // başka alt takım
+            Assert.Empty(AvailableTransitions.For(Files(WorkflowState.Kontrolde, "20_SU_Suspension"), cfg, Lead)); // başka alt takım
         }
 
         [Fact]
@@ -60,7 +60,7 @@ namespace PdmBridge.Core.Tests
             Assert.DoesNotContain(WorkflowAction.Approve, AvailableTransitions.For(Files(WorkflowState.Calismada), cfg, Lead));
 
             var mixed = new List<VaultFile>(Files(WorkflowState.Calismada));
-            mixed.Add(new VaultFile { FileId = "2", RelativePath = "FS2026/Chassis/Parts/plaka.sldprt", State = WorkflowState.Kontrolde });
+            mixed.Add(new VaultFile { FileId = "2", RelativePath = "FS2026/10_CH_Chassis/Parts/plaka.sldprt", State = WorkflowState.Kontrolde });
             Assert.Empty(AvailableTransitions.For(mixed, cfg, Lead));
             Assert.Contains("farklı durumlarda", AvailableTransitions.ExplainNone(mixed, cfg, Lead));
             // Yönetici için Çalışmada + Kontrolde ortak: onayla ve iptal et.
