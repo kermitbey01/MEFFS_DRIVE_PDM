@@ -693,7 +693,7 @@ namespace PdmBridge.Agent.UI
             _runtime = runtime;
             var cs = runtime.ClientSettings;
 
-            Text = "PDM Bridge — Bağlantı, Klasör Yapısı (vault.json) ve Yönetici Ayarları";
+            Text = $"PDM Bridge {PdmBridge.Core.AppVersion.Display} — Bağlantı, Klasör Yapısı (vault.json) ve Yönetici Ayarları";
             Size = new Size(1000, 700);
             MinimumSize = new Size(840, 600);
             StartPosition = FormStartPosition.CenterParent;

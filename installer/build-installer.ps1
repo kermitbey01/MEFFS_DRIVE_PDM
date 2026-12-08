@@ -12,10 +12,11 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
-    powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 1.2.0 -DefaultLocalVaultPath "C:\PDMBridge\Kasa"
+    powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -DefaultLocalVaultPath "C:\PDMBridge\Kasa"
+
+    Surum Directory.Build.props dosyasindan okunur (AppDisplayVersion ve Version); yeni surum icin orayi guncelleyin.
 #>
 param(
-    [string]$Version = (Get-Date -Format "yyyy.M.d"),
 
     # Takim uyelerinin bilgisayarinda yerel kasanin acilacagi klasor. Bos birakilirsa bu bilgisayardaki ayar kullanilir.
     [string]$DefaultLocalVaultPath = "",
@@ -36,6 +37,15 @@ $OutDir = Join-Path $InstallerDir "out"
 $Staging = Join-Path $OutDir "staging"
 
 function Write-Step([string]$text) { Write-Host $text -ForegroundColor Yellow }
+
+# Surum: Directory.Build.props tek kaynak (uygulama ve Setup ayni surumu gosterir).
+[xml]$props = Get-Content (Join-Path $RepoRoot "Directory.Build.props") -Raw
+$NumericVersion = "$($props.Project.PropertyGroup.Version)".Trim()
+# AppDisplayVersion "v$(Version)" gibi MSBuild ifadesi icerebilir; burada elle acilir.
+$Version = "$($props.Project.PropertyGroup.AppDisplayVersion)".Trim().Replace('$(Version)', $NumericVersion)
+if (-not $Version -or $NumericVersion -notmatch '^\d+(\.\d+){1,3}$') {
+    throw "Directory.Build.props icinde AppDisplayVersion / sayisal Version okunamadi."
+}
 
 Write-Host "=== PDM Drive Bridge Setup Derleyici (surum $Version) ===" -ForegroundColor Cyan
 
@@ -125,14 +135,12 @@ Write-Host "  Yonetici imzasi    : $(if ($bundle.TrustedAdminPublicKeyXml) { 'va
 Write-Step "2/4: PdmBridge.Agent derleniyor (self-contained, win-x64)..."
 & $DotnetExe publish "$RepoRoot\src\PdmBridge.Agent\PdmBridge.Agent.csproj" `
     -c Release -r win-x64 --self-contained true `
-    -p:Version=$Version `
     -o "$Staging\Agent"
 if ($LASTEXITCODE -ne 0) { throw "Agent derlenemedi (cikis kodu $LASTEXITCODE)." }
 
 Write-Step "3/4: PdmBridge.SwAddin (SOLIDWORKS eklentisi) derleniyor..."
 & $DotnetExe build "$RepoRoot\src\PdmBridge.SwAddin\PdmBridge.SwAddin.csproj" `
     -c Release `
-    -p:Version=$Version `
     -o "$Staging\SwAddin"
 if ($LASTEXITCODE -ne 0) { throw "SOLIDWORKS eklentisi derlenemedi (cikis kodu $LASTEXITCODE)." }
 
@@ -142,7 +150,7 @@ Get-ChildItem $Staging -Recurse -Include "client_secret*.json", "*.dpapi", "clie
 
 # --- Setup ---------------------------------------------------------------------------------------------------------
 Write-Step "4/4: Setup dosyasi derleniyor (Inno Setup)..."
-& $IsccPath "/DAppVersion=$Version" "/DStagingDir=$Staging" "/DOutputDir=$OutDir" "$InstallerDir\PdmBridge.iss"
+& $IsccPath "/DAppVersion=$Version" "/DNumericVersion=$NumericVersion" "/DStagingDir=$Staging" "/DOutputDir=$OutDir" "$InstallerDir\PdmBridge.iss"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup derlemesi basarisiz (cikis kodu $LASTEXITCODE)." }
 
 $setupExe = Join-Path $OutDir "PDM_Drive_Bridge_Setup_$Version.exe"

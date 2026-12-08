@@ -472,6 +472,30 @@ namespace PdmBridge.Agent.UI
                 BackColor = Color.FromArgb(235, 238, 245)
             };
 
+            // Uygulama sürümü: durum çubuğunun sağ ucunda. Durum metni uzasa da altına girmesin diye durum
+            // çubuğunun sağ boşluğu sürüm etiketinin genişliği kadar tutulur.
+            // (Dock = Right kullanılmaz: docklu etiket bu sağ boşluğun içine itilirdi.)
+            var versionLabel = new Label
+            {
+                Text = PdmBridge.Core.AppVersion.Display,
+                AutoSize = true,
+                ForeColor = Color.FromArgb(110, 115, 125),
+                BackColor = Color.Transparent
+            };
+            void PlaceVersionLabel()
+            {
+                int gap = LogicalToDeviceUnits(8);
+                versionLabel.Location = new Point(
+                    Math.Max(0, _statusLabel.ClientSize.Width - versionLabel.Width - gap),
+                    Math.Max(0, (_statusLabel.ClientSize.Height - versionLabel.Height) / 2));
+                var p = _statusLabel.Padding;
+                if (p.Right != versionLabel.Width + 2 * gap)
+                    _statusLabel.Padding = new Padding(p.Left, p.Top, versionLabel.Width + 2 * gap, p.Bottom);
+            }
+            versionLabel.SizeChanged += (_, __) => PlaceVersionLabel();
+            _statusLabel.Resize += (_, __) => PlaceVersionLabel();
+            _statusLabel.Controls.Add(versionLabel);
+
             Controls.Add(split);
             Controls.Add(toolbar);
             Controls.Add(_statusLabel);

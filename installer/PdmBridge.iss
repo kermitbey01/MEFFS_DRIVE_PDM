@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
+#ifndef NumericVersion
+  #define NumericVersion "1.0.0"
+#endif
 #ifndef StagingDir
   #define StagingDir "out\staging"
 #endif
@@ -21,7 +24,9 @@ AppId={{681342F4-BA61-4FA6-A60F-0AB5BC3A7F7F}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-VersionInfoVersion={#AppVersion}
+; Windows dosya sürümü sayısal olmalı (Directory.Build.props → Version).
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={autopf}\PDM Drive Bridge
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

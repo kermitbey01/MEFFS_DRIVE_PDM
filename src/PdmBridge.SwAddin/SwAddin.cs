@@ -169,7 +169,10 @@ namespace PdmBridge.SwAddin
             using (var rk = Registry.LocalMachine.CreateSubKey(keyPath))
             {
                 rk?.SetValue(null, 1, RegistryValueKind.DWord);
-                rk?.SetValue("Description", AddinDescription);
+                // Sürüm eklentinin kendi DLL'inden okunur: RegAsm sırasında başka DLL yüklemeye gerek kalmasın.
+                var version = (System.Attribute.GetCustomAttribute(t.Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute))
+                    as System.Reflection.AssemblyInformationalVersionAttribute)?.InformationalVersion;
+                rk?.SetValue("Description", string.IsNullOrEmpty(version) ? AddinDescription : $"{AddinDescription} (sürüm {version})");
                 rk?.SetValue("Title", AddinTitle);
             }
 
