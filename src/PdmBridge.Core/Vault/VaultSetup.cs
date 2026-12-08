@@ -289,8 +289,10 @@ namespace PdmBridge.Core.Vault
                 }
             }
 
-            // 3) Optional: Safely relocate files from old folders and delete ONLY empty old folders
-            if (cleanEmptyOldFolders)
+            // 3) Optional: Safely relocate files from old folders and delete ONLY empty old folders.
+            //    İki seçenek bağımsızdır: eskiden taşıma yalnızca "boş klasörleri temizle" de seçiliyse yapılıyordu;
+            //    "taşı" işaretli, "temizle" işaretsizken hiçbir dosya taşınmıyordu.
+            if (cleanEmptyOldFolders || relocateFilesFromOldFolders)
             {
                 Report("Taşınacak dosyalar belirleniyor...");
                 var migrationPlan = await AnalyzeFolderMigrationAsync(config, includeDefaultSubfolders: true, ct)
@@ -299,30 +301,48 @@ namespace PdmBridge.Core.Vault
                 if (relocateFilesFromOldFolders && migrationPlan.FilesToRelocateFromOldFolders.Count > 0)
                 {
                     int mi = 0, mTotal = migrationPlan.FilesToRelocateFromOldFolders.Count;
-                    foreach (var moveItem in migrationPlan.FilesToRelocateFromOldFolders)
+                    foreach (var skipped in migrationPlan.FilesToRelocateFromOldFolders.Where(m => !m.WillMove))
                     {
-                        Report($"Dosya taşınıyor ({++mi}/{mTotal}): {Path.GetFileName(moveItem.CurrentRelativePath)}");
-                        if (!moveItem.WillMove)
-                        {
-                            PdmLog.Info($"Taşınmadı: {moveItem.CurrentRelativePath} ({moveItem.SkipReason})");
-                            result.SkippedFilesCount++;
-                            continue;
-                        }
-                        try
-                        {
-                            await _remote.MoveItemToFolderAsync(moveItem.FileId, moveItem.TargetFolderRelativePath, ct)
-                                .ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (!(ex is OperationCanceledException))
-                        {
-                            // Tek dosya yüzünden tüm geçiş durmasın; eski klasörü dolu kaldığı için silinmez, tekrar çalıştırılabilir.
-                            PdmLog.Error($"Taşınamadı: {moveItem.CurrentRelativePath} -> {moveItem.TargetFolderRelativePath}/", ex);
-                            result.SkippedFilesCount++;
-                            continue;
-                        }
-                        PdmLog.Info($"Taşındı: {moveItem.CurrentRelativePath} -> {moveItem.TargetFolderRelativePath}/");
-                        result.RelocatedFilesCount++;
+                        PdmLog.Info($"Taşınmadı: {skipped.CurrentRelativePath} ({skipped.SkipReason})");
+                        result.SkippedFilesCount++;
+                        mi++;
                     }
+
+                    // Hedef klasörler önce sırayla oluşturulur: paralel taşımalar aynı klasörü aynı anda oluşturmaya
+                    // çalışırsa Drive'da aynı adlı iki klasör doğardı.
+                    var toMove = migrationPlan.FilesToRelocateFromOldFolders.Where(m => m.WillMove).ToList();
+                    foreach (var folder in toMove.Select(m => m.TargetFolderRelativePath).Distinct(StringComparer.OrdinalIgnoreCase))
+                        await _remote.EnsureFolderByPathAsync(folder, ct).ConfigureAwait(false);
+
+                    // Taşımalar 4'erli paralel (her biri ~3-4 sn'lik Drive istekleri; sırayla yüzlerce dosyada dakikalar sürüyordu).
+                    int relocated = 0, failedMoves = 0;
+                    using (var throttle = new SemaphoreSlim(4, 4))
+                    {
+                        await Task.WhenAll(toMove.Select(async moveItem =>
+                        {
+                            await throttle.WaitAsync(ct).ConfigureAwait(false);
+                            try
+                            {
+                                Report($"Dosya taşınıyor ({Interlocked.Increment(ref mi)}/{mTotal}): {Path.GetFileName(moveItem.CurrentRelativePath)}");
+                                await _remote.MoveItemToFolderAsync(moveItem.FileId, moveItem.TargetFolderRelativePath, ct)
+                                    .ConfigureAwait(false);
+                                PdmLog.Info($"Taşındı: {moveItem.CurrentRelativePath} -> {moveItem.TargetFolderRelativePath}/");
+                                Interlocked.Increment(ref relocated);
+                            }
+                            catch (Exception ex) when (!(ex is OperationCanceledException))
+                            {
+                                // Tek dosya yüzünden tüm geçiş durmasın; eski klasörü dolu kaldığı için silinmez, tekrar çalıştırılabilir.
+                                PdmLog.Error($"Taşınamadı: {moveItem.CurrentRelativePath} -> {moveItem.TargetFolderRelativePath}/", ex);
+                                Interlocked.Increment(ref failedMoves);
+                            }
+                            finally
+                            {
+                                throttle.Release();
+                            }
+                        })).ConfigureAwait(false);
+                    }
+                    result.RelocatedFilesCount += relocated;
+                    result.SkippedFilesCount += failedMoves;
 
                     Report("Boşalan eski klasörler belirleniyor...");
                     // Re-analyze after relocating files so newly emptied old folders can be cleaned up
@@ -331,10 +351,9 @@ namespace PdmBridge.Core.Vault
                 }
 
                 result.ProtectedNonEmptyFoldersCount = migrationPlan.NonEmptyOldFolders.Count;
-
                 int di = 0, dTotal = migrationPlan.EmptyOldFoldersToDelete.Count;
                 // Delete empty old folders from deepest to shallowest
-                foreach (var oldEmpty in migrationPlan.EmptyOldFoldersToDelete
+                foreach (var oldEmpty in (cleanEmptyOldFolders ? migrationPlan.EmptyOldFoldersToDelete : new List<RemoteItem>())
                     .OrderByDescending(f => f.RelativePath.Count(c => c == '/'))
                     .ThenByDescending(f => f.RelativePath.Length))
                 {
@@ -347,7 +366,7 @@ namespace PdmBridge.Core.Vault
                 }
 
                 // Also clean empty obsolete directories locally (never deletes any local file!)
-                if (!string.IsNullOrEmpty(localVaultRoot) && Directory.Exists(localVaultRoot))
+                if (cleanEmptyOldFolders && !string.IsNullOrEmpty(localVaultRoot) && Directory.Exists(localVaultRoot))
                 {
                     var approvedSet = new HashSet<string>(
                         (approvedFolders ?? Array.Empty<string>()).Select(VaultPathResolver.Normalize),

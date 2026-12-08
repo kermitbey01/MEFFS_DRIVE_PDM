@@ -47,6 +47,19 @@ namespace PdmBridge.Core.Remote
             string checkInByEmail,
             CancellationToken ct);
 
+        /// <summary>
+        /// Drive'daki dosyanın sunucu tarafı kopyasını hedef yola oluşturur (içerik yeniden yüklenmez; boyuttan bağımsız tek
+        /// istek). Hedef yolda zaten dosya varsa hiçbir şey yapmaz ve null döner (çağıran yüklemeyle günceller).
+        /// </summary>
+        Task<RemoteItem?> CopyFileToPathAsync(
+            string sourceFileId,
+            string targetRelativePath,
+            WorkflowState state,
+            string revision,
+            int version,
+            string checkInByEmail,
+            CancellationToken ct);
+
         Task<RemoteItem> CreateOrUpdateFileByPathAsync(
             string relativePath,
             Stream content,

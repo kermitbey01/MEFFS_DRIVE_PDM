@@ -43,7 +43,7 @@ namespace PdmBridge.Agent.UI
             var text = AssemblyCheckOutPrompt.BuildMessage(assemblies, candidates, lockedByOthers);
             var answer = owner == null
                 ? MessageBox.Show(text, AssemblyCheckOutPrompt.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question)
-                : MessageBox.Show(owner, text, AssemblyCheckOutPrompt.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                : MessageBox.Show(UiOwner.Of(owner), text, AssemblyCheckOutPrompt.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
 
             return answer == DialogResult.Yes
                 ? candidates.Select(c => c.RelativePath).ToList()

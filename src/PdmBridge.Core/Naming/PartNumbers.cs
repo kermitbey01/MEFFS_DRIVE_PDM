@@ -140,17 +140,25 @@ namespace PdmBridge.Core.Naming
             if (locks.Count > 0)
                 throw new InvalidOperationException($"{oldName} az önce check-out edildi; yeniden adlandırılmadı.");
 
-            await remote.RenameItemAsync(f.FileId, newFileName, ct).ConfigureAwait(false);
             var folder = FileRelocation.FolderOf(f.RelativePath);
             var newPath = string.IsNullOrEmpty(folder) ? newFileName : folder + "/" + newFileName;
+
+            // Ön kontrol yerel listeyle yapıldı; bu arada başka biri aynı klasöre aynı adla dosya eklemiş olabilir
+            // (Drive aynı adlı iki dosyaya izin verir, kasa yolu belirsizleşirdi). Son kez Drive'a sorulur.
+            var taken = await remote.GetFileByRelativePathAsync(newPath, ct).ConfigureAwait(false);
+            if (taken != null && !string.Equals(taken.FileId, f.FileId, StringComparison.Ordinal))
+                throw new InvalidOperationException($"Klasörde {newFileName} adlı bir dosya az önce eklendi; yeniden adlandırılmadı.");
+
+            await remote.RenameItemAsync(f.FileId, newFileName, ct).ConfigureAwait(false);
             PdmLog.Info($"Dosya yeniden adlandırıldı: {f.RelativePath} -> {newPath} ({who.Email}).");
 
             try
             {
+                // Eski ad işareti ve geçmiş kaydı bağımsız: paralel.
                 using var empty = new MemoryStream();
-                await remote.CreateOrUpdateFileByPathAsync(MarkerPath(config, f.FileId, oldName), empty, WorkflowState.Calismada,
-                    "00", 1, who.Email, ct).ConfigureAwait(false);
-                await remote.AppendHistoryAsync(f.FileId, new HistoryEntry
+                var markerTask = remote.CreateOrUpdateFileByPathAsync(MarkerPath(config, f.FileId, oldName), empty, WorkflowState.Calismada,
+                    "00", 1, who.Email, ct);
+                var historyTask = remote.AppendHistoryAsync(f.FileId, new HistoryEntry
                 {
                     TimestampUtc = remote.ServerUtcNow,
                     EventType = HistoryEvent,
@@ -162,7 +170,8 @@ namespace PdmBridge.Core.Naming
                     UserDisplayName = who.EffectiveName,
                     Comment = $"{oldName} → {newFileName}",
                     RelatedPath = f.RelativePath
-                }, ct).ConfigureAwait(false);
+                }, ct);
+                await Task.WhenAll(markerTask, historyTask).ConfigureAwait(false);
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {

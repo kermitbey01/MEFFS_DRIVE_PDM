@@ -63,7 +63,7 @@ namespace PdmBridge.Agent.UI
                 var error = ValidateInput();
                 if (error != null)
                 {
-                    MessageBox.Show(this, error, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), error, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 DialogResult = DialogResult.OK;

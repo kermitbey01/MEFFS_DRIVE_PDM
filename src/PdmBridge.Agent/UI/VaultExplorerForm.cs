@@ -490,11 +490,22 @@ namespace PdmBridge.Agent.UI
             FormClosed += (_, __) => _runtime.Notifications.Changed -= onNotificationsChanged;
             Shown += (_, __) => _notificationStack.Rebuild();
 
-            _runtime.SyncCompleted += (_, __) =>
+            // Arka plan iş parçacığından gelir. Pencere kapanınca abonelik bırakılır (yoksa kapanan pencere bellekte kalıyor ve
+            // kapanış anına denk gelen BeginInvoke hata veriyordu).
+            EventHandler<PdmBridge.Core.Sync.SyncSummary> onSync = (_, __) =>
             {
-                if (IsHandleCreated)
-                    BeginInvoke(new Action(RefreshGrid));
+                try
+                {
+                    if (IsHandleCreated && !IsDisposed)
+                        BeginInvoke(new Action(() => { if (!IsDisposed) RefreshGrid(); }));
+                }
+                catch (InvalidOperationException)
+                {
+                    // Tutamaç tam bu anda yok edildi: yenilenecek pencere yok.
+                }
             };
+            _runtime.SyncCompleted += onSync;
+            FormClosed += (_, __) => _runtime.SyncCompleted -= onSync;
 
             Shown += (_, __) =>
             {
@@ -706,6 +717,8 @@ namespace PdmBridge.Agent.UI
 
                 var row = _grid.Rows[rowIdx];
                 row.Tag = f;
+                if (_pendingCellText.TryGetValue(f.RelativePath, out var pendingCell))
+                    row.Cells[pendingCell.Column].Value = pendingCell.Text;
                 row.Height = LogicalToDeviceUnits(48);
                 row.Cells["Thumb"].Value = GetRowThumbnail(f);
                 // Üzerine gelince: kasadaki klasörü ve açıklama.
@@ -959,11 +972,20 @@ namespace PdmBridge.Agent.UI
 
         private async System.Threading.Tasks.Task RunSyncNowAsync()
         {
-            _statusLabel.Text = "Google Drive ile eşitleniyor...";
+            SetActionStatus("⏳ Google Drive ile eşitleniyor…", TimeSpan.FromMinutes(2));
             var resp = await _runtime.HandleIpcRequestAsync(new IpcRequest { Command = IpcCommandType.SyncNow }, CancellationToken.None);
+            if (IsDisposed)
+                return;
             RefreshGrid();
-            MessageBox.Show(this, resp.Message, "Senkronizasyon", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            if (resp.Success)
+            {
+                SetActionStatus("✔ " + resp.Message, TimeSpan.FromSeconds(15));
+            }
+            else
+            {
+                SetActionStatus("⚠ Eşitleme başarısız", TimeSpan.FromSeconds(20));
+                MessageBox.Show(UiOwner.Of(this), resp.Message, "Senkronizasyon", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private async System.Threading.Tasks.Task ExecuteSelectedCommandAsync(IpcCommandType cmd)
@@ -986,15 +1008,78 @@ namespace PdmBridge.Agent.UI
                     r => _runtime.HandleIpcRequestAsync(r, CancellationToken.None)));
             }
 
-            var resp = await _runtime.HandleIpcRequestAsync(new IpcRequest
+            string column, pendingText, title;
+            switch (cmd)
+            {
+                case IpcCommandType.CheckOut:
+                    column = "LockedBy"; pendingText = "⏳ Check-out alınıyor…"; title = "Check-out"; break;
+                case IpcCommandType.UndoCheckOut:
+                    column = "LockedBy"; pendingText = "⏳ Check-out iptal ediliyor…"; title = "Undo Check-out"; break;
+                case IpcCommandType.GetLatest:
+                    column = "Ver"; pendingText = "⏳ İndiriliyor…"; title = "Son Sürümü Al"; break;
+                default:
+                    column = "State"; pendingText = "⏳ İşleniyor…"; title = "PDM Bridge"; break;
+            }
+
+            await RunOptimisticAsync(paths, column, pendingText, title, () => _runtime.HandleIpcRequestAsync(new IpcRequest
             {
                 Command = cmd,
                 FilePaths = paths
-            }, CancellationToken.None);
+            }, CancellationToken.None));
+        }
 
+        // Drive'a yazılması süren işlemler (check-out, check-in…): satırın ilgili hücresi hemen "⏳ …" gösterir; tablo bu
+        // sırada senkron yüzünden yenilense de korunur. Yol → (sütun, metin).
+        private readonly Dictionary<string, (string Column, string Text)> _pendingCellText =
+            new Dictionary<string, (string Column, string Text)>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// İyimser arayüz: kullanıcı işlemi başlatır başlatmaz satırlar "⏳" ile güncellenir ve beklemeden çalışmaya devam
+        /// edebilir. Başarıda sonuç durum çubuğunda görünür (açılır pencere yok); hata olursa (ya da yerel değişiklik
+        /// yedeklendiyse) pencereyle bildirilir ve satırlar Drive'daki gerçek duruma döner.
+        /// </summary>
+        private async Task RunOptimisticAsync(IReadOnlyCollection<string> paths, string column, string pendingText, string title,
+            Func<Task<IpcResponse>> operation)
+        {
+            var set = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+            foreach (var p in set)
+                _pendingCellText[p] = (column, pendingText);
+            foreach (DataGridViewRow r in _grid.Rows)
+            {
+                if (r.Tag is VaultFile f && set.Contains(f.RelativePath))
+                    r.Cells[column].Value = pendingText;
+            }
+            SetActionStatus($"{pendingText} ({set.Count} dosya) — çalışmaya devam edebilirsiniz", TimeSpan.FromMinutes(5));
+
+            IpcResponse resp;
+            try
+            {
+                resp = await operation();
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Error($"{title} başarısız.", ex);
+                resp = new IpcResponse { Success = false, Message = ex.Message };
+            }
+            finally
+            {
+                foreach (var p in set)
+                    _pendingCellText.Remove(p);
+            }
+
+            if (IsDisposed)
+                return;
             RefreshGrid();
-            MessageBox.Show(this, resp.Message, "PDM Bridge", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            bool backedUp = resp.Message.IndexOf("yedeklendi", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (resp.Success)
+                SetActionStatus("✔ " + resp.Message.Replace("\n", "  ·  "), TimeSpan.FromSeconds(20));
+            else
+                SetActionStatus("⚠ " + title + " tamamlanamadı", TimeSpan.FromSeconds(20));
+            if (!resp.Success || backedUp)
+            {
+                MessageBox.Show(UiOwner.Of(this), resp.Message, title + (resp.Success ? string.Empty : " — Hata"), MessageBoxButtons.OK,
+                    resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
         }
 
         private async System.Threading.Tasks.Task ShowCheckInForSelectedAsync()
@@ -1007,16 +1092,15 @@ namespace PdmBridge.Agent.UI
             if (dlg.ShowDialog(this) != DialogResult.OK || dlg.SelectedPaths.Count == 0)
                 return;
 
-            var resp = await _runtime.HandleIpcRequestAsync(new IpcRequest
-            {
-                Command = IpcCommandType.CheckIn,
-                FilePaths = dlg.SelectedPaths.ToList(),
-                Comment = dlg.Comment
-            }, CancellationToken.None);
-
-            RefreshGrid();
-            MessageBox.Show(this, resp.Message, "Check-in Sonucu", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            var paths = dlg.SelectedPaths.ToList();
+            var comment = dlg.Comment;
+            await RunOptimisticAsync(paths, "LockedBy", "⏳ Check-in yapılıyor…", "Check-in",
+                () => _runtime.HandleIpcRequestAsync(new IpcRequest
+                {
+                    Command = IpcCommandType.CheckIn,
+                    FilePaths = paths,
+                    Comment = comment
+                }, CancellationToken.None));
         }
 
         private async System.Threading.Tasks.Task ShowTransitionForSelectedAsync()
@@ -1030,7 +1114,7 @@ namespace PdmBridge.Agent.UI
             var allowed = AvailableTransitions.For(selected, _runtime.VaultConfig, me);
             if (allowed.Count == 0)
             {
-                MessageBox.Show(this, AvailableTransitions.ExplainNone(selected, _runtime.VaultConfig, me),
+                MessageBox.Show(UiOwner.Of(this), AvailableTransitions.ExplainNone(selected, _runtime.VaultConfig, me),
                     "Durum / Onay", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1109,7 +1193,7 @@ namespace PdmBridge.Agent.UI
             {
                 SetActionStatus(null, TimeSpan.Zero);
                 RefreshGrid(); // Satırlar Drive'daki gerçek (değişmemiş) duruma döner
-                MessageBox.Show(this, resp.Message, "Durum Geçişi Sonucu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), resp.Message, "Durum Geçişi Sonucu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1191,19 +1275,19 @@ namespace PdmBridge.Agent.UI
             var maintenance = _runtime.MaintenanceService;
             if (maintenance == null || _runtime.Remote == null)
             {
-                MessageBox.Show(this, "Google Drive'a bağlı değilsiniz; hata düzeltme modu açılamaz.", "PDM Bridge",
+                MessageBox.Show(UiOwner.Of(this), "Google Drive'a bağlı değilsiniz; hata düzeltme modu açılamaz.", "PDM Bridge",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             if (!MaintenanceService.CanUse(_runtime.VaultConfig, _runtime.CurrentUser))
             {
-                MessageBox.Show(this, "Hata düzeltme modunu yalnızca Yöneticiler (vault.json'daki admins listesi) açabilir.",
+                MessageBox.Show(UiOwner.Of(this), "Hata düzeltme modunu yalnızca Yöneticiler (vault.json'daki admins listesi) açabilir.",
                     "PDM Bridge — Yetki", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
-            var confirm = MessageBox.Show(this,
+            var confirm = MessageBox.Show(UiOwner.Of(this),
                 "Hata düzeltme modu açılacak.\n\n" +
                 "Önce Drive'da .pdmbridge/debug-yedekleri/ altına bir yedek alınır: kasadaki tüm dosyaların " +
                 "revizyon/sürüm/durum bilgileri ve vault.json.\n\n" +
@@ -1225,7 +1309,7 @@ namespace PdmBridge.Agent.UI
             {
                 PdmLog.Error("Hata düzeltme yedeği alınamadı.", ex);
                 SetActionStatus(null, TimeSpan.Zero);
-                MessageBox.Show(this, $"Yedek alınamadığı için hata düzeltme modu açılmadı:\n\n{ex.Message}",
+                MessageBox.Show(UiOwner.Of(this), $"Yedek alınamadığı için hata düzeltme modu açılmadı:\n\n{ex.Message}",
                     "PDM Bridge — Hata Düzeltme", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -1252,7 +1336,7 @@ namespace PdmBridge.Agent.UI
 
             if (string.IsNullOrEmpty(file.FileId))
             {
-                MessageBox.Show(this, "Bu dosya henüz kasaya check-in edilmemiş; düzeltilecek revizyon/sürüm yok.", "PDM Bridge",
+                MessageBox.Show(UiOwner.Of(this), "Bu dosya henüz kasaya check-in edilmemiş; düzeltilecek revizyon/sürüm yok.", "PDM Bridge",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1288,7 +1372,7 @@ namespace PdmBridge.Agent.UI
             else
             {
                 SetActionStatus(null, TimeSpan.Zero);
-                MessageBox.Show(this, result.Message, "PDM Bridge — Hata Düzeltme", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), result.Message, "PDM Bridge — Hata Düzeltme", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1351,7 +1435,7 @@ namespace PdmBridge.Agent.UI
             else
             {
                 SetActionStatus(null, TimeSpan.Zero);
-                MessageBox.Show(this, string.Join("\n", messages), "PDM Bridge — Hata Düzeltme",
+                MessageBox.Show(UiOwner.Of(this), string.Join("\n", messages), "PDM Bridge — Hata Düzeltme",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -1374,17 +1458,17 @@ namespace PdmBridge.Agent.UI
                 var dir = System.IO.Path.GetDirectoryName(local);
                 if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
                 {
-                    MessageBox.Show(this, $"{System.IO.Path.GetFileName(local)} bu bilgisayara henüz inmemiş; klasörü açılıyor.",
+                    MessageBox.Show(UiOwner.Of(this), $"{System.IO.Path.GetFileName(local)} bu bilgisayara henüz inmemiş; klasörü açılıyor.",
                         "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     System.Diagnostics.Process.Start("explorer.exe", $"\"{dir}\"");
                     return;
                 }
-                MessageBox.Show(this, $"Dosya bu bilgisayarda yok:\n{local}\n\nSenkron tamamlanınca tekrar deneyin.",
+                MessageBox.Show(UiOwner.Of(this), $"Dosya bu bilgisayarda yok:\n{local}\n\nSenkron tamamlanınca tekrar deneyin.",
                     "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Klasör açılamadı:\n" + ex.Message, "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), "Klasör açılamadı:\n" + ex.Message, "Dosya konumu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1616,13 +1700,13 @@ namespace PdmBridge.Agent.UI
             var selected = GetSelectedFiles().FirstOrDefault();
             if (selected == null || string.IsNullOrEmpty(selected.FileId))
             {
-                MessageBox.Show(this, "Önce kasadaki bir parça ya da montaj seçin.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(UiOwner.Of(this), "Önce kasadaki bir parça ya da montaj seçin.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             var subject = ProductionPackage.SubjectFor(_runtime, selected);
             if (subject == null || string.IsNullOrEmpty(subject.FileId))
             {
-                MessageBox.Show(this, "Bu teknik resmin gösterdiği model bulunamadı (resim SOLIDWORKS görev panelinden check-in yapılınca belli olur).",
+                MessageBox.Show(UiOwner.Of(this), "Bu teknik resmin gösterdiği model bulunamadı (resim SOLIDWORKS görev panelinden check-in yapılınca belli olur).",
                     title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1653,7 +1737,7 @@ namespace PdmBridge.Agent.UI
             {
                 PdmLog.Error($"Üretim paketi oluşturulamadı: {subject.RelativePath}", ex);
                 SetActionStatus(null, TimeSpan.Zero);
-                MessageBox.Show(this, "Paket oluşturulamadı:\n\n" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), "Paket oluşturulamadı:\n\n" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             finally
@@ -1670,7 +1754,7 @@ namespace PdmBridge.Agent.UI
                 ? $"Brief oluşturuldu:\n{zipPath}\n\n{data.Drawings.Count} teknik resim sayfası dahil." + warnings + "\n\nŞimdi açılsın mı?"
                 : $"Paket oluşturuldu:\n{zipPath}\n\n{data.Contents.Count} dosya: model, {data.Drawings.Count} teknik resim, brief (PDF)." +
                   warnings + "\n\nKlasörde gösterilsin mi?";
-            if (MessageBox.Show(this, done, title, MessageBoxButtons.YesNo,
+            if (MessageBox.Show(UiOwner.Of(this), done, title, MessageBoxButtons.YesNo,
                     data.Warnings.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information) == DialogResult.Yes)
             {
                 try
@@ -1832,7 +1916,7 @@ namespace PdmBridge.Agent.UI
             if (res.Success)
                 SetActionStatus("✔ " + res.Message, TimeSpan.FromSeconds(10));
             else
-                MessageBox.Show(this, res.Message, "Red uyarısı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), res.Message, "Red uyarısı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             RefreshGrid();
         }
 
@@ -2113,7 +2197,7 @@ namespace PdmBridge.Agent.UI
 
             if (!System.IO.File.Exists(fullPath))
             {
-                MessageBox.Show(this,
+                MessageBox.Show(UiOwner.Of(this),
                     $"Dosya bu bilgisayarda yok:\n{fullPath}\n\nÖnce \"Son Sürümü Al\" ile indirin.",
                     "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
@@ -2130,7 +2214,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Dosya açılamadı:\n{fullPath}\n\n{ex.Message}",
+                MessageBox.Show(UiOwner.Of(this), $"Dosya açılamadı:\n{fullPath}\n\n{ex.Message}",
                     "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }

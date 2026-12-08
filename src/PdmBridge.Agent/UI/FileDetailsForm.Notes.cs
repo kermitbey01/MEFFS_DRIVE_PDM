@@ -186,7 +186,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error($"Not eklenemedi: {f.RelativePath}", ex);
-                MessageBox.Show(this, "Not kaydedilemedi:\n" + ex.Message, "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), "Not kaydedilemedi:\n" + ex.Message, "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally
             {
@@ -253,7 +253,7 @@ namespace PdmBridge.Agent.UI
             {
                 if (NoteText.Length == 0)
                 {
-                    MessageBox.Show(this, "Not boş olamaz.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(UiOwner.Of(this), "Not boş olamaz.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 DialogResult = DialogResult.OK;

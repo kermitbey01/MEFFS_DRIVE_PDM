@@ -197,7 +197,12 @@ namespace PdmBridge.Core.Vault
                                      !string.Equals(e.Md5, kv.Value.Md5Checksum, StringComparison.OrdinalIgnoreCase))
                         .ToList();
 
-                    var stale = _byParent.Keys.Where(k => !remoteRefs.ContainsKey(k)).ToList();
+                    // Check-in'den hemen sonra eklenen (MD5'i henüz bilinmeyen) liste Drive ağaç önbelleğine bir senkron
+                    // gecikmeyle düşer; o arada "Drive'da yok" sayılıp silinmesin.
+                    var stale = _byParent
+                        .Where(kv => !remoteRefs.ContainsKey(kv.Key) && !string.IsNullOrEmpty(kv.Value.Md5))
+                        .Select(kv => kv.Key)
+                        .ToList();
                     foreach (var k in stale)
                         _byParent.Remove(k);
                     removedAny = stale.Count > 0;

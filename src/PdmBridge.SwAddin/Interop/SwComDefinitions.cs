@@ -35,6 +35,33 @@ namespace PdmBridge.SwAddin.Interop
         /// <summary>Eklenti yüklenirken (ConnectToSW, SOLIDWORKS ana thread'i) bir kez çağrılır.</summary>
         public static void CaptureUiThread() => _uiThreadId = Thread.CurrentThread.ManagedThreadId;
 
+        /// <summary>
+        /// SOLIDWORKS (MFC) mesaj döngüsünde WinForms senkronizasyon bağlamı kalıcı değildir: özellikle bir Form.ShowDialog()
+        /// kapanınca WinForms önceki bağlamı (null) geri yükler. Sonraki await'ler iş parçacığı havuzunda devam eder ve
+        /// SOLIDWORKS COM / WinForms kontrollerine yanlış iş parçacığından erişilir. UI iş parçacığında, her giriş noktasında
+        /// ve her ShowDialog'dan sonra çağrılır.
+        /// </summary>
+        public static void EnsureUiSyncContext()
+        {
+            if (_uiThreadId != 0 && Thread.CurrentThread.ManagedThreadId != _uiThreadId)
+                return; // UI dışı iş parçacığına UI bağlamı kurulmaz
+            if (!(SynchronizationContext.Current is System.Windows.Forms.WindowsFormsSynchronizationContext))
+                SynchronizationContext.SetSynchronizationContext(new System.Windows.Forms.WindowsFormsSynchronizationContext());
+        }
+
+        /// <summary>ShowDialog + bağlamın geri kurulması (bkz. <see cref="EnsureUiSyncContext"/>).</summary>
+        public static System.Windows.Forms.DialogResult ShowModal(System.Windows.Forms.Form form, System.Windows.Forms.IWin32Window? owner = null)
+        {
+            try
+            {
+                return owner != null ? form.ShowDialog(owner) : form.ShowDialog();
+            }
+            finally
+            {
+                EnsureUiSyncContext();
+            }
+        }
+
         private static void WarnIfOffUiThread(string operation)
         {
             if (_uiThreadId != 0 && Thread.CurrentThread.ManagedThreadId != _uiThreadId)
@@ -554,6 +581,59 @@ namespace PdmBridge.SwAddin.Interop
             catch (Exception ex)
             {
                 PdmLog.Warn($"Belgenin salt-okunur durumu değiştirilemedi ({docPath}, readOnly={readOnly}).", ex);
+            }
+        }
+
+        /// <summary>
+        /// Açık belgelerin dosya kilidini bırakır (belge SOLIDWORKS'te açık kalır), böylece Agent diskteki dosyayı Drive'daki
+        /// sürümle değiştirebilir (Son Sürümü Al / Undo Check-out). Kaydedilmemiş değişikliği olan belgeye dokunulmaz:
+        /// sonraki yeniden yükleme o değişiklikleri silerdi. Kilidi bırakılan yollar döner; işlem bitince
+        /// <see cref="ReloadDocuments"/> ile yeniden yüklenmeleri gerekir.
+        /// </summary>
+        public static List<string> ReleaseFileLocks(object? swAppObj, IEnumerable<string> docPaths)
+        {
+            var released = new List<string>();
+            var swApp = App(swAppObj);
+            if (swApp == null)
+                return released;
+            WarnIfOffUiThread(nameof(ReleaseFileLocks));
+            foreach (var path in docPaths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (swApp.GetOpenDocumentByName(path) is IModelDoc2 doc && !doc.GetSaveFlag())
+                    {
+                        // false: zaten kilit yoktu (ör. salt-okunur açılmış). Yine de işlemden sonra yeniden yüklenmeli.
+                        doc.ForceReleaseLocks();
+                        released.Add(path);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Warn($"Belgenin dosya kilidi bırakılamadı: {path}", ex);
+                }
+            }
+            return released;
+        }
+
+        /// <summary>Dosya kilidi bırakılan belgeleri diskteki (yeni) halinden yeniden yükler ve kilidi geri alır.</summary>
+        public static void ReloadDocuments(object? swAppObj, IEnumerable<string> docPaths, Func<string, bool> readOnlyFor)
+        {
+            var swApp = App(swAppObj);
+            if (swApp == null)
+                return;
+            WarnIfOffUiThread(nameof(ReloadDocuments));
+            foreach (var path in docPaths)
+            {
+                try
+                {
+                    if (swApp.GetOpenDocumentByName(path) is IModelDoc2 doc)
+                        doc.ReloadOrReplace(readOnlyFor(path), path, true);
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Error($"Belge yeniden yüklenemedi: {path}", ex);
+                }
             }
         }
 

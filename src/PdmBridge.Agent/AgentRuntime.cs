@@ -268,10 +268,12 @@ namespace PdmBridge.Agent
                 _checkInService?.UpdateConfiguration(_vaultConfig, _currentUser);
                 _workflowEngine?.UpdateConfiguration(_vaultConfig, _currentUser);
                 if (!sum.IsOffline)
+                {
                     ProcessNotifications();
-                SyncCompleted?.Invoke(this, sum);
-                if (!sum.IsOffline)
                     _ = RefreshReferenceIndexSafeAsync();
+                }
+                // Arayüz en son: bir pencerenin hatası yukarıdaki işleri atlatmasın.
+                SyncCompleted?.Invoke(this, sum);
             };
             // Çakışmada senkron dosyaya dokunmaz; kullanıcıya "hangisi kasaya gitsin" diye sorulur.
             _syncEngine.ConflictHandler = (rel, reason) => _conflictService?.Register(rel, reason) ?? false;

@@ -7,6 +7,7 @@ using PdmBridge.Core.Diagnostics;
 using PdmBridge.Core.Naming;
 using PdmBridge.Ipc;
 using PdmBridge.Shared.UI;
+using PdmBridge.SwAddin.Interop;
 using SolidWorks.Interop.sldworks;
 
 namespace PdmBridge.SwAddin.Events
@@ -92,7 +93,7 @@ namespace PdmBridge.SwAddin.Events
                     extension == "SLDASM" ? "PDM Bridge — Yeni montajın adı" : "PDM Bridge — Yeni parçanın adı",
                     PeekAsync, allowNativeDialog: true, info.NamingSheetUrl);
                 var owner = Owner();
-                if ((owner != null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) != DialogResult.OK)
+                if (SwHostHelper.ShowModal(dlg, owner) != DialogResult.OK)
                     return 1; // vazgeçti: kaydetme
                 if (dlg.UseNativeDialog)
                     return 0;

@@ -282,7 +282,7 @@ namespace PdmBridge.Agent.UI
             {
                 if (SelectedAction == WorkflowAction.Reject && Comment.Length == 0)
                 {
-                    MessageBox.Show(this, "Red gerekçesi yazın (tasarımcı neyi düzelteceğini görsün).", Text,
+                    MessageBox.Show(UiOwner.Of(this), "Red gerekçesi yazın (tasarımcı neyi düzelteceğini görsün).", Text,
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -290,11 +290,11 @@ namespace PdmBridge.Agent.UI
                 {
                     if (Comment.Length == 0)
                     {
-                        MessageBox.Show(this, "Kural dışı geçiş için gerekçe yazın; geçmişe işlenecek.", Text,
+                        MessageBox.Show(UiOwner.Of(this), "Kural dışı geçiş için gerekçe yazın; geçmişe işlenecek.", Text,
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
-                    if (MessageBox.Show(this, "Bu geçiş normal onay akışının dışında. Yönetici yetkinizle yapılacak ve " +
+                    if (MessageBox.Show(UiOwner.Of(this), "Bu geçiş normal onay akışının dışında. Yönetici yetkinizle yapılacak ve " +
                             "dosyanın geçmişine \"kural dışı geçiş\" olarak işlenecek.\n\nDevam edilsin mi?", Text,
                             MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                         return;
@@ -429,7 +429,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Geçmiş yüklenemedi: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"Geçmiş yüklenemedi: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -455,12 +455,12 @@ namespace PdmBridge.Agent.UI
             try
             {
                 await _runtime.VersionArchive.DownloadVersionToFileAsync(entry, sfd.FileName, CancellationToken.None);
-                MessageBox.Show(this, $"Sürüm indirildi:\n{sfd.FileName}", "Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(UiOwner.Of(this), $"Sürüm indirildi:\n{sfd.FileName}", "Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"İndirme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"İndirme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -492,7 +492,7 @@ namespace PdmBridge.Agent.UI
                     CancellationToken.None);
 
                 MessageBox.Show(
-                    this,
+                    UiOwner.Of(this),
                     $"Toplam {exported.Count} dosya orijinal adlarıyla indirildi:\n{fbd.SelectedPath}",
                     "Montaj Paketi İndirildi",
                     MessageBoxButtons.OK,
@@ -501,7 +501,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Montaj paketi indirilemedi: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"Montaj paketi indirilemedi: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }
@@ -877,7 +877,7 @@ namespace PdmBridge.Agent.UI
                 catch (Exception ex)
                 {
                     PdmLog.Error(ex);
-                    MessageBox.Show(this, ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(UiOwner.Of(this), ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             };
             var btnStandardLayout = new Button
@@ -901,7 +901,7 @@ namespace PdmBridge.Agent.UI
                         cfg.SeasonFolder = txtQuickSeason.Text.Trim().Replace('\\', '/').Trim('/');
                     StandardVaultLayout.ApplyTo(cfg);
                     _txtVaultJson.Text = cfg.ToJson();
-                    MessageBox.Show(this,
+                    MessageBox.Show(UiOwner.Of(this),
                         "Standart klasör yapısı aşağıdaki vault.json metnine yüklendi (henüz Drive'a yazılmadı).\n\n" +
                         "Mevcut dosyaları yeni yerlerine taşımak için '📁 Klasör Yapısını Önizle ve Onaylayarak Oluştur...' " +
                         "butonuna basın; hangi dosyanın nereye gideceğini onaydan önce gösterir.",
@@ -910,7 +910,7 @@ namespace PdmBridge.Agent.UI
                 catch (Exception ex)
                 {
                     PdmLog.Error(ex);
-                    MessageBox.Show(this, ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(UiOwner.Of(this), ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             };
 
@@ -927,7 +927,7 @@ namespace PdmBridge.Agent.UI
                 var remote = _runtime.Remote;
                 if (remote == null)
                 {
-                    MessageBox.Show(this, "Önce Drive bağlantısını kurun.", "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(UiOwner.Of(this), "Önce Drive bağlantısını kurun.", "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 using var open = new OpenFileDialog
@@ -939,7 +939,7 @@ namespace PdmBridge.Agent.UI
                 if (open.ShowDialog(this) != DialogResult.OK)
                     return;
                 if (_runtime.Naming.SheetUrl != null &&
-                    MessageBox.Show(this, "Kasada zaten bir isimlendirme listesi var. Yeni yüklenen liste onun yerine geçer (eskisi Drive'da kalır, " +
+                    MessageBox.Show(UiOwner.Of(this), "Kasada zaten bir isimlendirme listesi var. Yeni yüklenen liste onun yerine geçer (eskisi Drive'da kalır, " +
                                           "elle silebilirsiniz). Devam edilsin mi?", "İsimlendirme Listesi",
                         MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
                     return;
@@ -955,7 +955,7 @@ namespace PdmBridge.Agent.UI
                     }
                     var url = await _runtime.Naming.UploadTemplateAsync(remote, _runtime.VaultConfig, bytes, System.Threading.CancellationToken.None);
                     var c = _runtime.Naming.Current;
-                    if (MessageBox.Show(this,
+                    if (MessageBox.Show(UiOwner.Of(this),
                             $"Liste Google Sheet olarak yüklendi: {c.Teams.Count} takım, {c.Subsystems.Count} alt sistem, {c.Types.Count} tür, " +
                             $"{c.Directions.Count} yön.\n\nEkibin düzenleyebilmesi için Sheet'i Drive'da paylaşın (kasanın paylaşımı yeterliyse ek bir şey gerekmez).\n\n" +
                             "Sheet şimdi açılsın mı?", "İsimlendirme Listesi", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
@@ -964,7 +964,7 @@ namespace PdmBridge.Agent.UI
                 catch (Exception ex)
                 {
                     PdmLog.Error("İsimlendirme listesi yüklenemedi.", ex);
-                    MessageBox.Show(this, "Yüklenemedi:\n" + ex.Message, "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), "Yüklenemedi:\n" + ex.Message, "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 finally
                 {
@@ -978,7 +978,7 @@ namespace PdmBridge.Agent.UI
                 var url = _runtime.Naming.SheetUrl;
                 if (url == null)
                 {
-                    MessageBox.Show(this, "Kasada henüz isimlendirme listesi yok; yönetici \"İsimlendirme Listesini Yükle\" ile yükleyebilir. " +
+                    MessageBox.Show(UiOwner.Of(this), "Kasada henüz isimlendirme listesi yok; yönetici \"İsimlendirme Listesini Yükle\" ile yükleyebilir. " +
                                           "O zamana kadar yerleşik liste kullanılır.", "İsimlendirme Listesi", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
@@ -1211,7 +1211,7 @@ namespace PdmBridge.Agent.UI
             {
                 if (_runtime.BackupService == null)
                 {
-                    MessageBox.Show(this, "Önce 1. sekmeden Google Drive bağlantısını kurmalısınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), "Önce 1. sekmeden Google Drive bağlantısını kurmalısınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
@@ -1231,7 +1231,7 @@ namespace PdmBridge.Agent.UI
 
                     RefreshBackupList();
                     MessageBox.Show(
-                        this,
+                        UiOwner.Of(this),
                         $"Kasa yedeği başarıyla oluşturuldu!\n\nDosya: {res.BackupZipPath}\nToplam Dosya: {res.FileCount}\nToplam Boyut: {res.TotalBytes / (1024.0 * 1024.0):F2} MB",
                         "Yedekleme Tamamlandı",
                         MessageBoxButtons.OK,
@@ -1240,7 +1240,7 @@ namespace PdmBridge.Agent.UI
                 catch (Exception ex)
                 {
                     PdmLog.Error(ex);
-                    MessageBox.Show(this, $"Yedekleme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(UiOwner.Of(this), $"Yedekleme hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 finally
                 {
@@ -1380,7 +1380,7 @@ namespace PdmBridge.Agent.UI
         {
             if (!IsCurrentUserOrBootstrapAdmin())
             {
-                MessageBox.Show(this, "Yalnızca mevcut bir Yönetici yeni yönetici atayabilir.", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), "Yalnızca mevcut bir Yönetici yeni yönetici atayabilir.", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1392,7 +1392,7 @@ namespace PdmBridge.Agent.UI
 
             if (string.IsNullOrWhiteSpace(myEmail))
             {
-                MessageBox.Show(this, "Önce 1. sekmeden Google ile giriş yapın veya e-posta kutusuna kendi Google adresinizi yazın.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), "Önce 1. sekmeden Google ile giriş yapın veya e-posta kutusuna kendi Google adresinizi yazın.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1407,14 +1407,14 @@ namespace PdmBridge.Agent.UI
         {
             if (!IsCurrentUserOrBootstrapAdmin())
             {
-                MessageBox.Show(this, "Rol atama işlemini yalnızca Kasa Yöneticisi (Admin) yapabilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), "Rol atama işlemini yalnızca Kasa Yöneticisi (Admin) yapabilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
             var email = _txtRoleEmail.Text.Trim();
             if (string.IsNullOrWhiteSpace(email) || !email.Contains("@"))
             {
-                MessageBox.Show(this, "Lütfen geçerli bir Google e-posta adresi girin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), "Lütfen geçerli bir Google e-posta adresi girin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1436,7 +1436,7 @@ namespace PdmBridge.Agent.UI
                 var checkedSubs = _clbRoleSubteams.CheckedItems.Cast<string>().ToList();
                 if (checkedSubs.Count == 0)
                 {
-                    MessageBox.Show(this, "Kontrolcü rolü için sağdaki listeden en az bir Alt Takım işaretlemelisiniz.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), "Kontrolcü rolü için sağdaki listeden en az bir Alt Takım işaretlemelisiniz.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
@@ -1458,7 +1458,7 @@ namespace PdmBridge.Agent.UI
         {
             if (!IsCurrentUserOrBootstrapAdmin())
             {
-                MessageBox.Show(this, "Rol kaldırma işlemini yalnızca Kasa Yöneticisi (Admin) yapabilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), "Rol kaldırma işlemini yalnızca Kasa Yöneticisi (Admin) yapabilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1502,7 +1502,7 @@ namespace PdmBridge.Agent.UI
             if (IsDisposed || Disposing || !IsHandleCreated)
                 MessageBox.Show(text, caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                MessageBox.Show(this, text, caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(UiOwner.Of(this), text, caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void RefreshAdminPermissionsUi()
@@ -1552,10 +1552,28 @@ namespace PdmBridge.Agent.UI
                 }
 
                 var targetPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "team-config.json");
-                cs.ExportTeamBundleConfig(targetPath);
+                try
+                {
+                    cs.ExportTeamBundleConfig(targetPath);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Setup ile Program Files'a kurulduysa uygulama klasörü yazılamaz: dosyanın yeri sorulur
+                    // (kurulum paketi için installer\build-installer.ps1 bu dosyayı zaten kendisi üretir).
+                    using var sfd = new SaveFileDialog
+                    {
+                        FileName = "team-config.json",
+                        Filter = "JSON (*.json)|*.json",
+                        InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+                    };
+                    if (sfd.ShowDialog(UiOwner.Of(this)) != DialogResult.OK)
+                        return;
+                    targetPath = sfd.FileName;
+                    cs.ExportTeamBundleConfig(targetPath);
+                }
 
                 MessageBox.Show(
-                    this,
+                    UiOwner.Of(this),
                     $"Hazır takım yapılandırması oluşturuldu:\n{targetPath}\n\n" +
                     "Artık uygulama klasörünü ZIP yapıp takıma dağıttığınızda, takım üyelerinin hiçbir ID veya JSON dosyası seçmesine gerek kalmaz; " +
                     "yalnızca '🔵 Google ile Giriş Yap' butonuna tıklayıp kendi Google hesaplarıyla giriş yapmaları yeterlidir!",
@@ -1566,7 +1584,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Paket oluşturulamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"Paket oluşturulamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -1576,7 +1594,7 @@ namespace PdmBridge.Agent.UI
             if (warning != null)
             {
                 var confirm = MessageBox.Show(
-                    this,
+                    UiOwner.Of(this),
                     warning + "\n\nYine de devam etmek istiyor musunuz?",
                     "Drive for Desktop Uyarısı",
                     MessageBoxButtons.YesNo,
@@ -1632,7 +1650,7 @@ namespace PdmBridge.Agent.UI
                 if (ok)
                 {
                     MessageBox.Show(
-                        this,
+                        UiOwner.Of(this),
                         $"Google Drive bağlantısı kuruldu!\nOturum: {_runtime.CurrentUser.EffectiveName} ({_runtime.CurrentUser.Email})",
                         "Bağlantı Başarılı",
                         MessageBoxButtons.OK,
@@ -1642,7 +1660,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Bağlantı kurulamadı:\n{ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"Bağlantı kurulamadı:\n{ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -1650,7 +1668,7 @@ namespace PdmBridge.Agent.UI
         {
             if (!IsCurrentUserOrBootstrapAdmin())
             {
-                MessageBox.Show(this, "Kasa yapısını (vault.json) yalnızca Kasa Yöneticisi (Admin) değiştirebilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), "Kasa yapısını (vault.json) yalnızca Kasa Yöneticisi (Admin) değiştirebilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1664,17 +1682,17 @@ namespace PdmBridge.Agent.UI
                 if (_runtime.Remote != null)
                 {
                     await _runtime.Remote.SaveVaultConfigAsync(parsed, CancellationToken.None);
-                    MessageBox.Show(this, "vault.json ayarları Drive'a kaydedildi. Diğer kullanıcılar bu formatı değiştiremez.", "Kaydedildi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(UiOwner.Of(this), "vault.json ayarları Drive'a kaydedildi. Diğer kullanıcılar bu formatı değiştiremez.", "Kaydedildi", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 else
                 {
-                    MessageBox.Show(this, "Ayarlar belleğe alındı (Drive bağlantısı kurulduğunda Drive'a yazılacak).", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(UiOwner.Of(this), "Ayarlar belleğe alındı (Drive bağlantısı kurulduğunda Drive'a yazılacak).", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
             }
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"JSON format hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"JSON format hatası: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -1694,13 +1712,13 @@ namespace PdmBridge.Agent.UI
         {
             if (!IsCurrentUserOrBootstrapAdmin())
             {
-                MessageBox.Show(this, "Kasa klasör yapısını yalnızca Kasa Yöneticisi (Admin) oluşturabilir veya değiştirebilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), "Kasa klasör yapısını yalnızca Kasa Yöneticisi (Admin) oluşturabilir veya değiştirebilir!", "Yetki Engellendi", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
             if (_runtime.VaultSetup == null)
             {
-                MessageBox.Show(this, "Önce 1. sekmeden Google Drive bağlantısını kurmalısınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), "Önce 1. sekmeden Google Drive bağlantısını kurmalısınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1715,7 +1733,7 @@ namespace PdmBridge.Agent.UI
                 var missing = StandardVaultLayout.MissingStandardFolders(cfg);
                 if (missing.Count > 0)
                 {
-                    var answer = MessageBox.Show(this,
+                    var answer = MessageBox.Show(UiOwner.Of(this),
                         "vault.json standart klasör yapısında değil. Eksik alt takım klasörleri:\n\n  " +
                         string.Join("\n  ", missing) + "\n\n" +
                         "Standart yapıya (00_VH_Vehicle, 10_CH_Chassis ... 99_SP_Standard_Parts) geçilsin ve mevcut dosyalar " +
@@ -1733,7 +1751,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"vault.json okunamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"vault.json okunamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1963,7 +1981,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, $"Kilitler alınamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), $"Kilitler alınamadı: {ex.Message}", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -1978,7 +1996,7 @@ namespace PdmBridge.Agent.UI
             bool isAdmin = roleResolver.IsAdmin(_runtime.CurrentUser.Email);
 
             var confirm = MessageBox.Show(
-                this,
+                UiOwner.Of(this),
                 $"'{path}' dosyasının kilidini zorla kaldırmak istediğinize emin misiniz?",
                 "Zorla Kilit Aç (Force Unlock)",
                 MessageBoxButtons.YesNo,
@@ -1991,12 +2009,12 @@ namespace PdmBridge.Agent.UI
             {
                 await _runtime.LockService.ForceUnlockAsync(fileId, "Yönetici panelinden kilit kaldırıldı.", isAdmin, CancellationToken.None);
                 await RefreshLocksGridAsync();
-                MessageBox.Show(this, "Kilit kaldırıldı.", "Başarılı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(UiOwner.Of(this), "Kilit kaldırıldı.", "Başarılı", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
                 PdmLog.Error(ex);
-                MessageBox.Show(this, ex.Message, "Yetki / İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(UiOwner.Of(this), ex.Message, "Yetki / İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }

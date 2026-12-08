@@ -29,6 +29,7 @@ namespace PdmBridge.SwAddin.TaskPane
         private readonly Label _unsavedBanner;
         private readonly Label _lblActiveDoc;
         private readonly Label _lblStateBadge;
+        private readonly Label _lblOpStatus;
         private readonly DataGridView _depsGrid;
         private readonly Timer _pollTimer;
         private string? _lastActivePath;
@@ -134,7 +135,20 @@ namespace PdmBridge.SwAddin.TaskPane
                 }
             });
 
+            // Son işlemin durumu/sonucu (başarıda açılır pencere yerine burada görünür).
+            _lblOpStatus = new Label
+            {
+                Dock = DockStyle.Top,
+                AutoSize = false,
+                Height = 40,
+                Visible = false,
+                Padding = new Padding(8, 2, 8, 2),
+                AutoEllipsis = true,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Regular)
+            };
+
             Controls.Add(_depsGrid);
+            Controls.Add(_lblOpStatus);
             Controls.Add(buttonPanel);
             Controls.Add(_unsavedBanner);
             Controls.Add(headerPanel);
@@ -186,11 +200,7 @@ namespace PdmBridge.SwAddin.TaskPane
         /// WinForms kontrollerine yanlış iş parçacığından erişilir (log'daki "UI thread dışından" uyarıları).
         /// Bu metot UI iş parçacığında çağrılır ve await'lerin tekrar buraya dönmesini garanti eder.
         /// </summary>
-        private static void EnsureUiSyncContext()
-        {
-            if (!(System.Threading.SynchronizationContext.Current is WindowsFormsSynchronizationContext))
-                System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-        }
+        private static void EnsureUiSyncContext() => SwHostHelper.EnsureUiSyncContext();
 
         /// <summary>
         /// Buton olayları async void'dir; içlerinden kaçan bir istisna SOLIDWORKS'ü çökertir.
@@ -199,6 +209,14 @@ namespace PdmBridge.SwAddin.TaskPane
         private async void RunSafe(string operation, Func<Task> action)
         {
             EnsureUiSyncContext();
+            // Sonuç artık başarıda pencereyle beklenmiyor; kullanıcı aynı düğmeye tekrar basarsa ikinci istek gitmesin.
+            if (_opInProgress)
+            {
+                ShowOpStatus($"⏳ Önceki işlem sürüyor ({_opName})… bitince tekrar deneyin.", OpBusyColor);
+                return;
+            }
+            _opInProgress = true;
+            _opName = operation;
             try
             {
                 await action();
@@ -206,13 +224,55 @@ namespace PdmBridge.SwAddin.TaskPane
             catch (Exception ex)
             {
                 PdmLog.Error($"Görev paneli işlemi başarısız: {operation}", ex);
+                ShowOpStatus($"⚠ {operation} tamamlanamadı", OpErrorColor);
                 MessageBox.Show(
                     $"{operation} sırasında beklenmeyen hata:\n\n{ex.Message}\n\nAyrıntılar: {PdmLog.LogFolder}",
                     "PDM Bridge — Hata",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }
+            finally
+            {
+                _opInProgress = false;
+            }
         }
+
+        private bool _opInProgress;
+        private string _opName = string.Empty;
+        private static readonly Color OpBusyColor = Color.FromArgb(120, 90, 0);
+        private static readonly Color OpOkColor = Color.FromArgb(20, 110, 50);
+        private static readonly Color OpErrorColor = Color.FromArgb(170, 30, 20);
+
+        private void ShowOpStatus(string text, Color color)
+        {
+            _lblOpStatus.Text = text;
+            _lblOpStatus.ForeColor = color;
+            _lblOpStatus.Visible = !string.IsNullOrEmpty(text);
+        }
+
+        /// <summary>
+        /// İşlem sonucu: başarıda yalnızca paneldeki durum satırı (açılır pencere yok); hata varsa — ya da yerel değişiklik
+        /// yedeklendiyse — pencereyle bildirilir.
+        /// </summary>
+        private void ReportResult(string title, IpcResponse resp)
+        {
+            var oneLine = (resp.Message ?? string.Empty).Replace("\n", "  ·  ");
+            if (resp.Success)
+                ShowOpStatus("✔ " + oneLine, OpOkColor);
+            else
+                ShowOpStatus($"⚠ {title} tamamlanamadı", OpErrorColor);
+
+            bool backedUp = (resp.Message ?? string.Empty).IndexOf("yedeklendi", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!resp.Success || backedUp)
+            {
+                MessageBox.Show(resp.Message, "PDM Bridge — " + title, MessageBoxButtons.OK,
+                    resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+        }
+
+        private static bool IsLockedByMeIn(IpcResponse resp, string path) =>
+            resp.FileStatuses.Any(s => string.Equals(s.FullLocalPath, path, StringComparison.OrdinalIgnoreCase) && s.IsLockedByMe &&
+                                       s.State == WorkflowState.Calismada);
 
         public void AttachToSolidWorks(object swAppObj)
         {
@@ -427,6 +487,7 @@ namespace PdmBridge.SwAddin.TaskPane
             var paths = targets.Select(t => t.FullLocalPath).ToList();
             paths.AddRange(await AskForAssemblyChildrenAsync(paths));
 
+            ShowOpStatus($"⏳ Check-out alınıyor ({paths.Count} dosya)…", OpBusyColor);
             var resp = await _pipeClient.SendAsync(new IpcRequest
             {
                 Command = IpcCommandType.CheckOut,
@@ -443,9 +504,8 @@ namespace PdmBridge.SwAddin.TaskPane
             foreach (var p in lockedNow)
                 SwHostHelper.SetDocumentReadOnly(_swAppObj, p, false);
 
+            ReportResult("Check-out", resp);
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
-            MessageBox.Show(resp.Message, "PDM Bridge — Check-out", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         /// <summary>
@@ -518,7 +578,7 @@ namespace PdmBridge.SwAddin.TaskPane
             Dictionary<string, string> descriptions;
             using (var prompt = new CheckInPromptForm(targetStatuses, "SOLIDWORKS üzerinden check-in"))
             {
-                if (prompt.ShowDialog() != DialogResult.OK)
+                if (SwHostHelper.ShowModal(prompt) != DialogResult.OK)
                     return;
                 comment = prompt.Comment;
                 descriptions = prompt.ChangedDescriptions;
@@ -534,6 +594,7 @@ namespace PdmBridge.SwAddin.TaskPane
                     drawingPdfs[t] = pdf;
             }
 
+            ShowOpStatus($"⏳ Check-in yapılıyor ({targets.Count} dosya)… SOLIDWORKS'te çalışmaya devam edebilirsiniz.", OpBusyColor);
             var resp = await _pipeClient.SendAsync(new IpcRequest
             {
                 Command = IpcCommandType.CheckIn,
@@ -557,9 +618,8 @@ namespace PdmBridge.SwAddin.TaskPane
                     SwHostHelper.SetDocumentReadOnly(_swAppObj, t, true);
             }
 
+            ReportResult("Check-in", resp);
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
-            MessageBox.Show(resp.Message, "PDM Bridge — Check-in", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         public async Task RunGetLatestAsync()
@@ -568,21 +628,30 @@ namespace PdmBridge.SwAddin.TaskPane
             if (targets.Count == 0)
                 return;
 
-            var resp = await _pipeClient.SendAsync(new IpcRequest
+            var paths = targets.Select(t => t.FullLocalPath).ToList();
+            ShowOpStatus($"⏳ Son sürüm indiriliyor ({paths.Count} dosya)…", OpBusyColor);
+            // SOLIDWORKS açık belgenin dosyasını kilitli tutar; Agent'ın dosyayı değiştirebilmesi için kilit bırakılır,
+            // işlemden sonra belge diskteki yeni halinden yeniden yüklenir (eskiden "dosya başka bir işlemde açık" hatası).
+            var released = SwHostHelper.ReleaseFileLocks(_swAppObj, paths);
+            IpcResponse resp;
+            try
             {
-                Command = IpcCommandType.GetLatest,
-                FilePaths = targets.Select(t => t.FullLocalPath).ToList()
-            });
-
-            var activePath = SwHostHelper.GetActiveDocumentPath(_swAppObj);
-            if (resp.Success && !string.IsNullOrWhiteSpace(activePath))
+                resp = await _pipeClient.SendAsync(new IpcRequest
+                {
+                    Command = IpcCommandType.GetLatest,
+                    FilePaths = paths
+                });
+            }
+            finally
             {
-                SwHostHelper.ReloadActiveDocument(_swAppObj, activePath!, readOnly: true);
+                SwHostHelper.ReloadDocuments(_swAppObj, released, p => !IsLockedByMeLast(p));
             }
 
+            ReportResult("Son Sürümü Al", resp);
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
-            MessageBox.Show(resp.Message, "PDM Bridge — Son Sürümü Al", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+
+            bool IsLockedByMeLast(string p) => targets.Any(t => string.Equals(t.FullLocalPath, p, StringComparison.OrdinalIgnoreCase) &&
+                                                                t.IsLockedByMe && t.State == WorkflowState.Calismada);
         }
 
         public async Task RunTransitionAsync()
@@ -604,6 +673,7 @@ namespace PdmBridge.SwAddin.TaskPane
             if (comment == null)
                 return;
 
+            ShowOpStatus($"⏳ Durum güncelleniyor ({targets.Count} dosya)…", OpBusyColor);
             var resp = await _pipeClient.SendAsync(new IpcRequest
             {
                 Command = IpcCommandType.Transition,
@@ -617,9 +687,8 @@ namespace PdmBridge.SwAddin.TaskPane
                 CustomPropertySync.SyncDocumentProperties(_swAppObj, resp.FileStatuses[0]);
             }
 
+            ReportResult("Durum Geçişi", resp);
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
-            MessageBox.Show(resp.Message, "PDM Bridge — Durum Geçişi", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         public async Task RunUndoCheckOutAsync()
@@ -647,22 +716,30 @@ namespace PdmBridge.SwAddin.TaskPane
             if (confirm != DialogResult.Yes)
                 return;
 
-            var resp = await _pipeClient.SendAsync(new IpcRequest
+            var paths = targets.Select(t => t.FullLocalPath).ToList();
+            ShowOpStatus($"⏳ Check-out iptal ediliyor ({paths.Count} dosya)…", OpBusyColor);
+            // Açık belgenin dosya kilidi bırakılmazsa Agent dosyayı geri yükleyemez (bkz. Son Sürümü Al). Kaydedilmemiş
+            // değişikliği olan belgeye dokunulmaz; o dosya için Agent "dosya açık" der ve check-out sizde kalır.
+            var released = SwHostHelper.ReleaseFileLocks(_swAppObj, paths);
+            IpcResponse resp;
+            try
             {
-                Command = IpcCommandType.UndoCheckOut,
-                FilePaths = targets.Select(t => t.FullLocalPath).ToList()
-            });
-
-            var activePath = SwHostHelper.GetActiveDocumentPath(_swAppObj);
-            if (resp.Success && !string.IsNullOrWhiteSpace(activePath) &&
-                targets.Any(t => string.Equals(t.FullLocalPath, activePath, StringComparison.OrdinalIgnoreCase)))
-            {
-                SwHostHelper.ReloadActiveDocument(_swAppObj, activePath!, readOnly: true);
+                resp = await _pipeClient.SendAsync(new IpcRequest
+                {
+                    Command = IpcCommandType.UndoCheckOut,
+                    FilePaths = paths
+                });
             }
+            catch
+            {
+                // Agent'a ulaşılamadı: dosyalar değişmedi, belgeler eski kilit durumlarıyla yeniden yüklenir.
+                SwHostHelper.ReloadDocuments(_swAppObj, released, p => false);
+                throw;
+            }
+            SwHostHelper.ReloadDocuments(_swAppObj, released, p => !IsLockedByMeIn(resp, p));
 
+            ReportResult("Undo Check-out", resp);
             await RefreshActiveDocumentStatusAsync(isPeriodicPoll: false);
-            MessageBox.Show(resp.Message, "PDM Bridge — Undo Check-out", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         /// <summary>
@@ -749,7 +826,7 @@ namespace PdmBridge.SwAddin.TaskPane
 
             using (var dlg = new VaultImportForm(plan, ctx))
             {
-                if (dlg.ShowDialog() != DialogResult.OK)
+                if (SwHostHelper.ShowModal(dlg) != DialogResult.OK)
                     return;
             }
 
@@ -930,7 +1007,7 @@ namespace PdmBridge.SwAddin.TaskPane
             form.AcceptButton = btnOk;
             form.CancelButton = btnCancel;
 
-            return form.ShowDialog() == DialogResult.OK ? txt.Text.Trim() : null;
+            return SwHostHelper.ShowModal(form) == DialogResult.OK ? txt.Text.Trim() : null;
         }
     }
 }

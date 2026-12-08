@@ -62,12 +62,12 @@ namespace PdmBridge.Agent.UI
 
             var local = Side("Bilgisayardaki", new Point(16, 122),
                 info.LocalExists
-                    ? $"Son değişiklik: {Time(info.LocalModified)}\nBoyut: {Size(info.LocalSize)}\nÜzerine kurulduğu sürüm: v{info.LocalBaseVersion}"
+                    ? $"Son değişiklik: {Time(info.LocalModified)}\nBoyut: {FormatSize(info.LocalSize)}\nÜzerine kurulduğu sürüm: v{info.LocalBaseVersion}"
                     : "Bilgisayarda dosya yok.");
             var remote = Side("Kasadaki (Drive)", new Point(308, 122),
                 $"v{info.RemoteVersion} · Rev {info.RemoteRevision} · {info.RemoteState.ToDisplayText()}\n" +
                 $"Son check-in: {(string.IsNullOrEmpty(info.RemoteCheckInBy) ? "—" : info.RemoteCheckInBy)}\n" +
-                $"Tarih: {Time(info.RemoteModified)}   Boyut: {Size(info.RemoteSize)}\n" +
+                $"Tarih: {Time(info.RemoteModified)}   Boyut: {FormatSize(info.RemoteSize)}\n" +
                 $"Check-out: {(string.IsNullOrEmpty(info.LockHolder) ? "yok" : info.LockHolder + (info.LockedByMe ? " (siz)" : string.Empty))}");
 
             var useLocal = ChoiceButton("↑ Bilgisayardaki sürümü kasaya at", new Point(16, 244),
@@ -142,7 +142,7 @@ namespace PdmBridge.Agent.UI
         private static string Time(DateTime? t) =>
             t.HasValue ? t.Value.ToString("dd.MM.yyyy HH:mm", CultureInfo.CurrentCulture) : "—";
 
-        private static string Size(long bytes) =>
+        private static string FormatSize(long bytes) =>
             bytes >= 1024 * 1024 ? (bytes / 1024.0 / 1024.0).ToString("0.0", CultureInfo.CurrentCulture) + " MB"
                                  : Math.Max(1, bytes / 1024).ToString(CultureInfo.CurrentCulture) + " KB";
     }
@@ -167,7 +167,7 @@ namespace PdmBridge.Agent.UI
                 catch (Exception ex)
                 {
                     PdmLog.Warn($"Çakışma bilgisi alınamadı: {relativePath}", ex);
-                    MessageBox.Show(owner, "Çakışma bilgisi alınamadı: " + ex.Message, "PDM Bridge — Çakışma",
+                    MessageBox.Show(UiOwner.Of(owner), "Çakışma bilgisi alınamadı: " + ex.Message, "PDM Bridge — Çakışma",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -196,7 +196,7 @@ namespace PdmBridge.Agent.UI
 
                 if (res.Success)
                     runtime.Notifications.DismissFor(NotificationKind.Conflict, info.RelativePath); // karar verildi
-                MessageBox.Show(owner, res.Message, "PDM Bridge — Çakışma",
+                MessageBox.Show(UiOwner.Of(owner), res.Message, "PDM Bridge — Çakışma",
                     MessageBoxButtons.OK, res.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
             }
             finally

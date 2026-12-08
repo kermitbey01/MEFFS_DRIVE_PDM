@@ -181,6 +181,7 @@ namespace PdmBridge.Core.Workflow
             }
 
             // Self-approval check when approving
+            Task<List<string>>? unapprovedTask = null;
             if (action == WorkflowAction.Approve)
             {
                 bool enforceSelfApprovalCheck = role == UserRole.Reviewer
@@ -201,32 +202,48 @@ namespace PdmBridge.Core.Workflow
                     }
                 }
 
-                // Reference check for assemblies & drawings
-                var unapproved = await FindUnapprovedDependenciesAsync(
+                // Montaj/çizim alt referans kontrolü (~3 sn Drive sorgusu) geçiş kilidinin oluşturulması ve oturma beklemesiyle
+                // (~3 sn) AYNI ANDA yürür; sonucu kilidin kazanılıp kazanılmadığına bakmadan önce beklenir.
+                unapprovedTask = FindUnapprovedDependenciesAsync(
                     vf.FileId,
                     remoteItem.Version,
                     batchPathsBeingApprovedTogether,
-                    ct).ConfigureAwait(false);
-
-                if (unapproved.Count > 0)
-                {
-                    return new TransitionResult
-                    {
-                        Outcome = TransitionOutcome.UnapprovedDependencies,
-                        UnapprovedDependencyPaths = unapproved,
-                        Message = $"Onaylanmamış alt referanslar var ({string.Join(", ", unapproved)}). Önce alt parçalar onaylanmalı veya birlikte seçilmelidir."
-                    };
-                }
+                    ct);
             }
-            tChecks = sw.ElapsedMilliseconds - tPre;
 
             // Acquire transition lock on Drive
-            var txLock = await _remote.CreateLockAsync(vf.FileId, norm, _identity, ct).ConfigureAwait(false);
+            LockRecord txLock;
+            try
+            {
+                txLock = await _remote.CreateLockAsync(vf.FileId, norm, _identity, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (unapprovedTask != null)
+                {
+                    try { await unapprovedTask.ConfigureAwait(false); } catch (Exception) { /* asıl hata kilit hatası */ }
+                }
+                throw;
+            }
             bool txLockReleased = false;
             try
             {
-                if (_settleDelay > TimeSpan.Zero)
-                    await Task.Delay(_settleDelay, ct).ConfigureAwait(false);
+                var settleTask = _settleDelay > TimeSpan.Zero ? Task.Delay(_settleDelay, ct) : Task.CompletedTask;
+                if (unapprovedTask != null)
+                {
+                    var unapproved = await unapprovedTask.ConfigureAwait(false);
+                    if (unapproved.Count > 0)
+                    {
+                        return new TransitionResult
+                        {
+                            Outcome = TransitionOutcome.UnapprovedDependencies,
+                            UnapprovedDependencyPaths = unapproved,
+                            Message = $"Onaylanmamış alt referanslar var ({string.Join(", ", unapproved)}). Önce alt parçalar onaylanmalı veya birlikte seçilmelidir."
+                        };
+                    }
+                }
+                tChecks = sw.ElapsedMilliseconds - tPre;
+                await settleTask.ConfigureAwait(false);
 
                 var allLocks = await _remote.ListLocksAsync(vf.FileId, ct).ConfigureAwait(false);
                 tLock = sw.ElapsedMilliseconds - tPre - tChecks;
@@ -371,7 +388,17 @@ namespace PdmBridge.Core.Workflow
             finally
             {
                 if (!txLockReleased)
-                    await _remote.DeleteLockAsync(txLock.LockId, ct).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await _remote.DeleteLockAsync(txLock.LockId, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        // Asıl sonucu/hatayı gizlemesin. Kalan geçiş kilidi bir sonraki işlemde "kilitli" görünür; log'a yazılır.
+                        PdmLog.Warn($"Geçiş kilidi bırakılamadı: {txLock.LockId} ({norm})", ex);
+                    }
+                }
             }
         }
 
@@ -679,7 +706,12 @@ namespace PdmBridge.Core.Workflow
                 if (batchSet.Contains(depNorm))
                     continue;
 
-                var depVf = _db.GetByRelativePath(depNorm);
+                // Önce kimlikle: parça montajın check-in'inden sonra yeniden adlandırıldı/taşındıysa eski yolda başka bir
+                // dosya olabilir (ya da hiç olmayabilir). Yol yalnızca kimliği bilinmeyen eski kayıtlar için.
+                var depVf = (!string.IsNullOrEmpty(dep.FileId) ? _db.GetByFileId(dep.FileId) : null)
+                            ?? (string.IsNullOrEmpty(dep.FileId) ? _db.GetByRelativePath(depNorm) : null);
+                if (depVf != null && batchSet.Contains(VaultPathResolver.Normalize(depVf.RelativePath)))
+                    continue;
                 if (depVf != null)
                 {
                     if (depVf.State != WorkflowState.Onaylandi)

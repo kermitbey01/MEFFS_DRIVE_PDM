@@ -67,7 +67,12 @@ namespace PdmBridge.Core.Vault
                 IncludesVersionArchive = includeVersionArchives
             };
 
-            using (var fs = new FileStream(zipFullPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            // Önce geçici adla yazılır, tamamlanınca asıl adı alır. Yarıda kalan (hata / iptal) yedek "PDM_Kasa_Yedek_*.zip"
+            // gibi görünüp eski yedekleri döndürürken sağlam bir yedeğin silinmesine yol açıyordu.
+            var partialPath = zipFullPath + ".partial";
+            try
+            {
+            using (var fs = new FileStream(partialPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
             using (var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
             {
                 foreach (var rf in remoteFiles)
@@ -88,7 +93,10 @@ namespace PdmBridge.Core.Vault
                         ? Path.Combine(localVaultRoot!, rel.Replace('/', Path.DirectorySeparatorChar))
                         : null;
 
-                    if (localCandidate != null && File.Exists(localCandidate) && new FileInfo(localCandidate).Length == rf.Size)
+                    // Yerel kopya yalnızca salt-okunursa (değiştirilmemiş kasa kopyası) kullanılır: check-out'ta düzenlenmiş
+                    // dosyanın boyutu tesadüfen aynıysa yedek kasadakini değil yereldeki yarım işi içerirdi.
+                    FileInfo? localInfo = localCandidate != null && File.Exists(localCandidate) ? new FileInfo(localCandidate) : null;
+                    if (localInfo != null && localInfo.IsReadOnly && localInfo.Length == rf.Size)
                     {
                         using var localFs = new FileStream(localCandidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                         await localFs.CopyToAsync(entryStream, 81920, ct).ConfigureAwait(false);
@@ -138,6 +146,13 @@ namespace PdmBridge.Core.Vault
                         JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
                     await mStream.WriteAsync(jsonBytes, 0, jsonBytes.Length, ct).ConfigureAwait(false);
                 }
+            }
+            File.Move(partialPath, zipFullPath);
+            }
+            catch
+            {
+                try { if (File.Exists(partialPath)) File.Delete(partialPath); } catch (IOException) { /* bir sonraki yedekte üzerine yazılır */ }
+                throw;
             }
 
             if (maxBackupsToKeep > 0)

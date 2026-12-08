@@ -144,11 +144,14 @@ namespace PdmBridge.Core.Tests
             }
         }
 
+        public int DownloadCallCount { get; private set; }
+
         public Task DownloadAsync(string fileId, Stream target, CancellationToken ct)
         {
             byte[] bytes;
             lock (_gate)
             {
+                DownloadCallCount++;
                 if (!_contentById.TryGetValue(fileId, out bytes!))
                     throw new FileNotFoundException(fileId);
             }
@@ -186,6 +189,31 @@ namespace PdmBridge.Core.Tests
                 _contentById[fileId] = bytes;
                 return Task.FromResult(CloneItem(item));
             }
+        }
+
+        public int CopyCallCount { get; private set; }
+
+        public Task<RemoteItem?> CopyFileToPathAsync(
+            string sourceFileId,
+            string targetRelativePath,
+            WorkflowState state,
+            string revision,
+            int version,
+            string checkInByEmail,
+            CancellationToken ct)
+        {
+            var norm = VaultPathResolver.Normalize(targetRelativePath);
+            byte[] bytes;
+            lock (_gate)
+            {
+                CopyCallCount++;
+                if (_itemsById.Values.Any(x => !x.IsTrashed && string.Equals(x.RelativePath, norm, StringComparison.OrdinalIgnoreCase)))
+                    return Task.FromResult<RemoteItem?>(null);
+                if (!_contentById.TryGetValue(sourceFileId, out bytes!))
+                    throw new FileNotFoundException(sourceFileId);
+            }
+            return CreateOrUpdateFileByPathAsync(norm, new MemoryStream(bytes), state, revision, version, checkInByEmail, ct)
+                .ContinueWith(t => (RemoteItem?)t.Result, TaskScheduler.Default);
         }
 
         public Task<RemoteItem> CreateOrUpdateFileByPathAsync(

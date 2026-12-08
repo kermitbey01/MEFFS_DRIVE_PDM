@@ -143,7 +143,7 @@ namespace PdmBridge.Agent.UI
 
                 if (!res.Success)
                 {
-                    MessageBox.Show(this, res.Message, "PDM Bridge — Bu sürümden devam et", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), res.Message, "PDM Bridge — Bu sürümden devam et", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
@@ -154,7 +154,7 @@ namespace PdmBridge.Agent.UI
                                : string.Empty) +
                            (res.BackupPath != null ? $"\n\nCheck-in yapılmamış yerel değişiklikleriniz yedeklendi:\n{res.BackupPath}" : string.Empty) +
                            "\n\nDosya şimdi SOLIDWORKS'te açılsın mı?";
-                if (MessageBox.Show(this, text, "PDM Bridge — Bu sürümden devam et", MessageBoxButtons.YesNo, MessageBoxIcon.Information)
+                if (MessageBox.Show(UiOwner.Of(this), text, "PDM Bridge — Bu sürümden devam et", MessageBoxButtons.YesNo, MessageBoxIcon.Information)
                     == DialogResult.Yes && _file != null)
                 {
                     _openInSolidWorks(_file);
@@ -198,12 +198,12 @@ namespace PdmBridge.Agent.UI
 
                 if (!res.Success || res.File == null)
                 {
-                    MessageBox.Show(this, res.Message, "PDM Bridge — Bu sürümden yeni dosya", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), res.Message, "PDM Bridge — Bu sürümden yeni dosya", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
                 _versionsStatus.Text = "✔ " + res.Message;
-                if (MessageBox.Show(this, res.Message + "\n\nYeni dosyanın detaylarına geçilsin mi?", "PDM Bridge — Bu sürümden yeni dosya",
+                if (MessageBox.Show(UiOwner.Of(this), res.Message + "\n\nYeni dosyanın detaylarına geçilsin mi?", "PDM Bridge — Bu sürümden yeni dosya",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                 {
                     ShowFile(res.File);

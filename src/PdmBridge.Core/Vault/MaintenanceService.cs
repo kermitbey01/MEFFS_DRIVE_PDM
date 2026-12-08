@@ -134,7 +134,7 @@ namespace PdmBridge.Core.Vault
             using (var ms = new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot, JsonOptions))))
             {
                 await _remote.CreateOrUpdateFileByPathAsync(
-                    $"{folder}/meta-veri.json", ms, WorkflowState.Calismada, "00", 1, who.Email, ct).ConfigureAwait(false);
+                    $"{folder}/meta-veri.json", ms, WorkflowState.Calismada, "00", 1, who.Email ?? string.Empty, ct).ConfigureAwait(false);
             }
 
             // vault.json'ın birebir kopyası (rol ve klasör ayarları da yanlışlıkla bozulursa geri alınabilsin).
@@ -145,7 +145,7 @@ namespace PdmBridge.Core.Vault
                 await _remote.DownloadAsync(vaultJson.FileId, raw, ct).ConfigureAwait(false);
                 raw.Position = 0;
                 await _remote.CreateOrUpdateFileByPathAsync(
-                    $"{folder}/vault.json", raw, WorkflowState.Calismada, "00", 1, who.Email, ct).ConfigureAwait(false);
+                    $"{folder}/vault.json", raw, WorkflowState.Calismada, "00", 1, who.Email ?? string.Empty, ct).ConfigureAwait(false);
             }
 
             PdmLog.Info($"Hata düzeltme yedeği alındı: {folder} ({snapshot.Files.Count} dosya), {who.Email}");

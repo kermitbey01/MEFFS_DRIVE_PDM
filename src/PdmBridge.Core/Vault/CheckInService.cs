@@ -19,7 +19,9 @@ namespace PdmBridge.Core.Vault
         NamingRuleViolation = 3,
         LocalFileNotFound = 4,
         /// <summary>Dosya Drive'daki son sürümle birebir aynı: yeni sürüm oluşturulmadı, sadece kilit bırakıldı.</summary>
-        NoChanges = 5
+        NoChanges = 5,
+        /// <summary>İlk yükleme sanılan dosya Drive'da aynı yolda zaten var (başkası eklemiş): üzerine yazılmadı.</summary>
+        AlreadyExistsInVault = 6
     }
 
     public sealed class CheckInResult
@@ -92,8 +94,8 @@ namespace PdmBridge.Core.Vault
             VaultFile vf, LockRecord myLock, RemoteItem remoteItem, string fullLocalPath, string localMd5, CancellationToken ct,
             PartPhysicalProperties? physical = null)
         {
-            await _remote.DeleteLockAsync(myLock.LockId, ct).ConfigureAwait(false);
-            SyncEngine.SetFileReadOnly(fullLocalPath, true);
+            // Kilidi bırakma ve geçmiş kaydı bağımsız: paralel.
+            var releaseTask = _remote.DeleteLockAsync(myLock.LockId, ct);
 
             var headRev = string.IsNullOrEmpty(remoteItem.HeadRevisionId) ? localMd5 : remoteItem.HeadRevisionId;
             var fi = new FileInfo(fullLocalPath);
@@ -107,9 +109,7 @@ namespace PdmBridge.Core.Vault
             vf.LockOwnerDisplayName = string.Empty;
             vf.LockMachine = string.Empty;
             vf.Status = LocalSyncStatus.Synced;
-            _db.UpsertFile(vf);
-
-            await _remote.AppendHistoryAsync(vf.FileId, new HistoryEntry
+            var historyTask = _remote.AppendHistoryAsync(vf.FileId, new HistoryEntry
             {
                 TimestampUtc = _remote.ServerUtcNow,
                 EventType = "UndoCheckOut",
@@ -122,7 +122,11 @@ namespace PdmBridge.Core.Vault
                 Comment = "Check-in: dosya değişmemişti, yeni sürüm oluşturulmadı; kilit bırakıldı.",
                 // Sürüm aynı kalsa da SOLIDWORKS'ün okuduğu malzeme/ağırlık bu sürüme işlenir (Detaylar gösterir).
                 Physical = physical
-            }, ct).ConfigureAwait(false);
+            }, ct);
+            await Task.WhenAll(releaseTask, historyTask).ConfigureAwait(false);
+
+            SyncEngine.SetFileReadOnly(fullLocalPath, true);
+            _db.UpsertFile(vf);
 
             return new CheckInResult
             {
@@ -165,11 +169,38 @@ namespace PdmBridge.Core.Vault
             var vf = _db.GetByRelativePath(norm);
             bool isFirstUpload = vf == null || string.IsNullOrEmpty(vf.FileId);
             LockRecord? myLock = null;
+            int remoteVersion = 0;
+            string? remoteRevision = null;
+
+            if (isFirstUpload)
+            {
+                // İlk yükleme sanılan dosya Drive'da aynı yolda zaten varsa (başka biri aynı adla eklemiş ya da yerel kayıt
+                // senkrondan önce): "oluştur veya güncelle" kilitsiz yeni sürüm yazıp başkasının dosyasını ezerdi.
+                var existing = await _remote.GetFileByRelativePathAsync(norm, ct).ConfigureAwait(false);
+                if (existing != null)
+                {
+                    var conflictPath = SyncEngine.BuildConflictFilePath(fullLocalPath, _identity.EffectiveName);
+                    File.Copy(fullLocalPath, conflictPath, overwrite: true);
+                    SyncEngine.SetFileReadOnly(conflictPath, false);
+                    return new CheckInResult
+                    {
+                        Outcome = CheckInOutcome.AlreadyExistsInVault,
+                        ConflictBackupPath = conflictPath,
+                        Message = $"Kasada bu yolda zaten bir dosya var (Rev {existing.Revision} · v{existing.Version}, son check-in: " +
+                                  $"{(string.IsNullOrEmpty(existing.LastCheckInBy) ? "—" : existing.LastCheckInBy)}). Üzerine yazılmadı; " +
+                                  $"dosyanız '{Path.GetFileName(conflictPath)}' olarak yedeklendi. Farklı bir adla kaydedin ya da " +
+                                  "kasadakini kullanmak için Son Sürümü Al yapın."
+                    };
+                }
+            }
 
             if (!isFirstUpload)
             {
-                // Verify lock ownership on Drive
-                var locks = await _remote.ListLocksAsync(vf!.FileId, ct).ConfigureAwait(false);
+                // Kilit sahipliği ve Drive'daki son sürüm birbirinden bağımsız: paralel sorgulanır.
+                var locksTask = _remote.ListLocksAsync(vf!.FileId, ct);
+                var remoteItemTask = _remote.GetFileItemAsync(vf.FileId, ct);
+                await Task.WhenAll(locksTask, remoteItemTask).ConfigureAwait(false);
+                var locks = locksTask.Result;
                 var winner = locks
                     .OrderBy(l => l.CreatedTimeUtc)
                     .ThenBy(l => l.LockId, StringComparer.Ordinal)
@@ -188,9 +219,11 @@ namespace PdmBridge.Core.Vault
                 myLock = winner;
 
                 // Layer 3: Verify head revision matches BaseRevisionId before uploading
-                var remoteItem = await _remote.GetFileItemAsync(vf.FileId, ct).ConfigureAwait(false);
+                var remoteItem = remoteItemTask.Result;
                 if (remoteItem != null)
                 {
+                    remoteVersion = remoteItem.Version;
+                    remoteRevision = remoteItem.Revision;
                     var headRev = string.IsNullOrEmpty(remoteItem.HeadRevisionId)
                         ? remoteItem.Md5Checksum
                         : remoteItem.HeadRevisionId;
@@ -223,10 +256,13 @@ namespace PdmBridge.Core.Vault
                 }
             }
 
-            int nextVersion = isFirstUpload ? 1 : (vf!.Version + 1);
-            string currentRevision = isFirstUpload || string.IsNullOrWhiteSpace(vf?.Revision)
+            // Drive'daki sürüm esas alınır: yerel kayıt geride kalmışsa (senkron gecikmesi) aynı sürüm numarası iki kez verilmesin.
+            int nextVersion = isFirstUpload ? 1 : (Math.Max(vf!.Version, remoteVersion) + 1);
+            string currentRevision = isFirstUpload
                 ? _config.InitialRevision
-                : vf!.Revision;
+                : !string.IsNullOrWhiteSpace(remoteRevision)
+                    ? remoteRevision!
+                    : string.IsNullOrWhiteSpace(vf?.Revision) ? _config.InitialRevision : vf!.Revision;
             var currentState = WorkflowState.Calismada;
 
             RemoteItem uploadedWorking;
@@ -257,21 +293,24 @@ namespace PdmBridge.Core.Vault
                 }
             }
 
-            // Copy snapshot into the subteam's _Versiyonlar folder with original filename
-            VersionArchiveResult archiveCopy;
-            using (var archiveStream = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            {
-                archiveCopy = await _versionArchive.SaveVersionSnapshotAsync(
-                    norm,
-                    archiveStream,
-                    currentState,
-                    currentRevision,
-                    nextVersion,
-                    _identity.Email,
-                    ct).ConfigureAwait(false);
-            }
+            // Yükleme bitti; bundan sonraki Drive işleri birbirinden bağımsız ve paralel:
+            //  - _Versiyonlar arşiv kopyası (sunucu tarafı kopya; içerik yeniden yüklenmez),
+            //  - montajın referans listesi,
+            //  - bırakılacak kilitlerin listesi.
+            // Geçmiş kaydı arşiv kopyasının kimliğini içerdiği için onlardan sonra, kilit bırakmayla birlikte yazılır.
+            var archiveTask = _versionArchive.SaveVersionSnapshotFromRemoteAsync(
+                norm,
+                uploadedWorking.FileId,
+                () => new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite),
+                currentState,
+                currentRevision,
+                nextVersion,
+                _identity.Email,
+                ct);
+            var locksToReleaseTask = _remote.ListLocksAsync(uploadedWorking.FileId, ct);
+            Task manifestTask = Task.CompletedTask;
+            AssemblyReferenceManifest? savedManifest = null;
 
-            // Save assembly reference manifest if references were passed
             if (referencedRelativePaths != null && referencedRelativePaths.Count > 0)
             {
                 var qtyByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -312,13 +351,17 @@ namespace PdmBridge.Core.Vault
                         UpdatedUtc = _remote.ServerUtcNow,
                         Dependencies = deps
                     };
-                    await _remote.SaveReferenceManifestAsync(manifest, ct).ConfigureAwait(false);
-                    ReferenceManifestSaved?.Invoke(this, manifest);
+                    manifestTask = _remote.SaveReferenceManifestAsync(manifest, ct);
+                    savedManifest = manifest;
                 }
             }
 
-            // Append history entry
-            await _remote.AppendHistoryAsync(uploadedWorking.FileId, new HistoryEntry
+            await Task.WhenAll(archiveTask, locksToReleaseTask, manifestTask).ConfigureAwait(false);
+            var archiveCopy = archiveTask.Result;
+            if (savedManifest != null)
+                ReferenceManifestSaved?.Invoke(this, savedManifest);
+
+            var historyTask = _remote.AppendHistoryAsync(uploadedWorking.FileId, new HistoryEntry
             {
                 TimestampUtc = _remote.ServerUtcNow,
                 EventType = "CheckIn",
@@ -340,19 +383,27 @@ namespace PdmBridge.Core.Vault
                 RelatedKind = extras?.RelatedKind ?? string.Empty,
                 RelatedVersionTimeUtc = extras?.RelatedVersionTimeUtc,
                 Physical = extras?.Physical
-            }, ct).ConfigureAwait(false);
+            }, ct);
 
-            // Release any locks held on this file
-            var allLocks = await _remote.ListLocksAsync(uploadedWorking.FileId, ct).ConfigureAwait(false);
-            foreach (var l in allLocks.Where(x => string.Equals(x.OwnerEmail, _identity.Email, StringComparison.OrdinalIgnoreCase)))
-            {
-                await _remote.DeleteLockAsync(l.LockId, ct).ConfigureAwait(false);
-            }
+            var releaseTasks = locksToReleaseTask.Result
+                .Where(x => string.Equals(x.OwnerEmail, _identity.Email, StringComparison.OrdinalIgnoreCase))
+                .Select(l => _remote.DeleteLockAsync(l.LockId, ct))
+                .ToList();
+            await Task.WhenAll(releaseTasks.Append(historyTask)).ConfigureAwait(false);
 
             // Make local file read-only and update local SQLite state
             SyncEngine.SetFileReadOnly(fullLocalPath, true);
             var fi = new FileInfo(fullLocalPath);
             var md5 = SyncEngine.ComputeFileMd5(fullLocalPath);
+            long localMtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            if (!string.IsNullOrEmpty(uploadedWorking.Md5Checksum) &&
+                !string.Equals(md5, uploadedWorking.Md5Checksum, StringComparison.OrdinalIgnoreCase))
+            {
+                // Yükleme sürerken dosya yeniden kaydedildi: kasaya giden içerik yereldekinden farklı. Kayıt kasadakini
+                // göstersin, MD5 önbelleği bu yerel dosyayı tanımasın (mtime 0): senkron farkı yakalayıp kullanıcıya sorar.
+                md5 = uploadedWorking.Md5Checksum;
+                localMtimeTicks = 0;
+            }
             var newRevId = string.IsNullOrEmpty(uploadedWorking.HeadRevisionId) ? md5 : uploadedWorking.HeadRevisionId;
 
             var updatedVaultFile = new VaultFile
@@ -362,7 +413,7 @@ namespace PdmBridge.Core.Vault
                 BaseRevisionId = newRevId,
                 RemoteRevisionId = newRevId,
                 Md5 = md5,
-                LocalMtimeTicks = fi.LastWriteTimeUtc.Ticks,
+                LocalMtimeTicks = localMtimeTicks,
                 Size = fi.Length,
                 LockId = string.Empty,
                 LockOwnerEmail = string.Empty,

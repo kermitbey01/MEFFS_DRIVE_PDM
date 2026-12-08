@@ -50,6 +50,13 @@ namespace PdmBridge.Agent
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += (_, e) =>
             {
+                // İşlem (Drive isteği) sürerken kullanıcı pencereyi kapattı; devam kodu kapanmış pencereye dokundu. İşlem
+                // tamamlanmıştır, kullanıcıya hata penceresi göstermek yanıltıcı olur: yalnızca log'a yazılır.
+                if (e.Exception is ObjectDisposedException)
+                {
+                    PdmLog.Warn("Kapanmış pencereye erişildi (işlem sürerken pencere kapatıldı); kullanıcıya gösterilmedi.", e.Exception);
+                    return;
+                }
                 PdmLog.Error("UI thread'de yakalanmamış hata.", e.Exception);
                 MessageBox.Show(
                     $"Beklenmeyen bir hata oluştu:\n\n{e.Exception.Message}\n\nAyrıntılar log klasöründe:\n{PdmLog.LogFolder}",

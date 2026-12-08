@@ -469,9 +469,19 @@ namespace PdmBridge.Agent.UI
             }
 
             VaultChanged?.Invoke(this, EventArgs.Empty);
+            if (IsDisposed)
+                return;
             RefreshList();
-            MessageBox.Show(this, resp.Message, approve ? "Onay sonucu" : "Red sonucu", MessageBoxButtons.OK,
-                resp.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            if (resp.Success)
+            {
+                // Başarıda açılır pencere yok: sonuç özet satırında görünür (liste zaten güncellendi).
+                _summary.Text = "✔ " + resp.Message.Replace("\n", "  ·  ");
+            }
+            else
+            {
+                MessageBox.Show(UiOwner.Of(this), resp.Message, approve ? "Onay sonucu" : "Red sonucu", MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
         }
     }
 
@@ -527,7 +537,7 @@ namespace PdmBridge.Agent.UI
             {
                 if (!_approve && Comment.Length == 0)
                 {
-                    MessageBox.Show(this, "Red gerekçesi yazın.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), "Red gerekçesi yazın.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 DialogResult = DialogResult.OK;

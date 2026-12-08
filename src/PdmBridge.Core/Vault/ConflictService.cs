@@ -217,13 +217,15 @@ namespace PdmBridge.Core.Vault
                     !string.Equals(SyncEngine.ComputeFileMd5(full), item.Md5Checksum, StringComparison.OrdinalIgnoreCase))
                 {
                     backup = SyncEngine.BuildConflictFilePath(full, me.EffectiveName);
-                    SyncEngine.SetFileReadOnly(full, false);
-                    File.Copy(full, backup, overwrite: true);
+                    File.Copy(full, backup, overwrite: false);
+                    SyncEngine.SetFileReadOnly(backup, false);
                 }
                 Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                // Kasa dosyaları salt-okunurdur; salt-okunur hedefin üzerine kopyalama UnauthorizedAccessException verirdi.
+                SyncEngine.SetFileReadOnly(full, false);
                 File.Copy(temp, full, overwrite: true);
             }
-            catch (IOException ex)
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
                 return (false, $"{Path.GetFileName(norm)} yazılamadı; dosya SOLIDWORKS'te açık olabilir. Kapatıp tekrar deneyin.\n({ex.Message})");
             }

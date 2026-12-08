@@ -381,7 +381,7 @@ namespace PdmBridge.Agent.UI
                 return;
             if (!v.HasArchive)
             {
-                MessageBox.Show(this, $"Resmin v{v.Version} sürümünün Drive'da kopyası yok; açılamaz.", "PDM Bridge",
+                MessageBox.Show(UiOwner.Of(this), $"Resmin v{v.Version} sürümünün Drive'da kopyası yok; açılamaz.", "PDM Bridge",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -396,7 +396,7 @@ namespace PdmBridge.Agent.UI
             {
                 PdmLog.Error($"Resmin geçmiş sürümü açılamadı: {d.RelativePath} v{v.Version}", ex);
                 _drawingsStatus.Text = string.Empty;
-                MessageBox.Show(this, $"v{v.Version} açılamadı:\n\n{ex.Message}", "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), $"v{v.Version} açılamadı:\n\n{ex.Message}", "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
     }

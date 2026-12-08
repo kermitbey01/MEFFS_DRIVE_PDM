@@ -33,7 +33,7 @@ namespace PdmBridge.Agent.UI
                 PdmLog.Error("Log klasörü açılamadı.", ex);
                 var text = $"Log klasörü açılamadı:\n{ex.Message}\n\nKlasör: {PdmLog.LogFolder}";
                 if (owner != null)
-                    MessageBox.Show(owner, text, "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(owner), text, "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 else
                     MessageBox.Show(text, "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }

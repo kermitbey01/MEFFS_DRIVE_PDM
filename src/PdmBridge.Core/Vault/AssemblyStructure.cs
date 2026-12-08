@@ -54,7 +54,7 @@ namespace PdmBridge.Core.Vault
                 QuantityInParent = 1,
                 TotalInRoot = 1
             };
-            var rootManifest = string.IsNullOrEmpty(rootFileId) ? null : manifestOf(rootFileId);
+            var rootManifest = string.IsNullOrEmpty(rootFileId) ? null : manifestOf(rootFileId!);
             if (rootManifest == null)
             {
                 root.MissingList = true;

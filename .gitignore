@@ -19,3 +19,6 @@ team-config.json
 *.conflict-*
 state.db
 state.db-*
+
+## Kurulum paketi ciktisi (takim ayarlarini/OAuth istemcisini icerir)
+installer/out/

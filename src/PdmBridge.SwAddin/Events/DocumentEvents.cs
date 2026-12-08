@@ -85,15 +85,25 @@ namespace PdmBridge.SwAddin.Events
 
                 if (ask == DialogResult.Yes)
                 {
-                    var latestResp = await _pipeClient.SendAsync(new IpcRequest
+                    // Açık belgenin dosya kilidi bırakılmadan Agent dosyayı değiştiremez ("başka işlemde açık" hatası).
+                    var released = SwHostHelper.ReleaseFileLocks(_swAppObj, new[] { docPath });
+                    IpcResponse latestResp;
+                    try
                     {
-                        Command = IpcCommandType.GetLatest,
-                        FilePaths = new List<string> { docPath }
-                    });
+                        latestResp = await _pipeClient.SendAsync(new IpcRequest
+                        {
+                            Command = IpcCommandType.GetLatest,
+                            FilePaths = new List<string> { docPath }
+                        });
+                    }
+                    finally
+                    {
+                        SwHostHelper.ReloadDocuments(_swAppObj, released, _ => !status.IsLockedByMe);
+                    }
 
-                    if (latestResp.Success)
+                    if (!latestResp.Success)
                     {
-                        SwHostHelper.ReloadActiveDocument(_swAppObj, docPath, readOnly: !status.IsLockedByMe);
+                        MessageBox.Show(latestResp.Message, "PDM Bridge — Son Sürümü Al", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
             }

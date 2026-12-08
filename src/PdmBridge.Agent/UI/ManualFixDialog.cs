@@ -112,14 +112,14 @@ namespace PdmBridge.Agent.UI
             {
                 if (string.IsNullOrWhiteSpace(_txtReason.Text))
                 {
-                    MessageBox.Show(this, "Lütfen düzeltmenin gerekçesini yazın.", "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(UiOwner.Of(this), "Lütfen düzeltmenin gerekçesini yazın.", "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     _txtReason.Focus();
                     return;
                 }
 
                 if (string.Equals(SelectedRevision, file.Revision, StringComparison.OrdinalIgnoreCase) && SelectedVersion == file.Version)
                 {
-                    MessageBox.Show(this, "Revizyon ve sürüm değişmedi.", "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(UiOwner.Of(this), "Revizyon ve sürüm değişmedi.", "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
 

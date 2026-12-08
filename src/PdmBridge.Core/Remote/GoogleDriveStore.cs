@@ -128,6 +128,7 @@ namespace PdmBridge.Core.Remote
         // (MEF27, MEF27/10_CH_Chassis...) her alt klasör için tekrar sorgulanmasın diye. Klasör silinince temizlenir.
         private readonly ConcurrentDictionary<string, string> _ensuredFolderIds =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _folderCreateGate = new SemaphoreSlim(1, 1);
 
         // Olay dosyaları değişmez (immutable); bir kez indirilen geçmiş kaydı tekrar indirilmez.
         private readonly ConcurrentDictionary<string, HistoryEntry> _historyEventCache =
@@ -223,17 +224,42 @@ namespace PdmBridge.Core.Remote
                 }
                 else
                 {
-                    var folderMeta = new DriveFile
+                    // Oluşturma tek kapıdan: aynı anda iki işlem (paralel check-in / taşıma) aynı yeni klasörü bulamayıp ikisi
+                    // de oluşturursa Drive'da aynı adlı iki klasör doğar ve dosyalar ikisine dağılırdı. Kapı içinde yeniden bakılır.
+                    await _folderCreateGate.WaitAsync(ct).ConfigureAwait(false);
+                    try
                     {
-                        Name = seg,
-                        MimeType = FolderMimeType,
-                        Parents = new List<string> { currentParentId }
-                    };
-                    var createReq = _service.Files.Create(folderMeta);
-                    createReq.SupportsAllDrives = true;
-                    createReq.Fields = "id,name";
-                    var created = await ExecuteWithRetryAsync(() => createReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
-                    currentParentId = created.Id;
+                        if (_ensuredFolderIds.TryGetValue(currentPath, out var raced))
+                        {
+                            currentParentId = raced;
+                            continue;
+                        }
+                        var again = await FindChildAsync(currentParentId, seg, onlyFolder: true, ct).ConfigureAwait(false);
+                        if (again != null)
+                        {
+                            currentParentId = again.Id;
+                        }
+                        else
+                        {
+                            var folderMeta = new DriveFile
+                            {
+                                Name = seg,
+                                MimeType = FolderMimeType,
+                                Parents = new List<string> { currentParentId }
+                            };
+                            var createReq = _service.Files.Create(folderMeta);
+                            createReq.SupportsAllDrives = true;
+                            createReq.Fields = "id,name";
+                            var created = await ExecuteWithRetryAsync(() => createReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
+                            currentParentId = created.Id;
+                        }
+                        _ensuredFolderIds[currentPath] = currentParentId;
+                    }
+                    finally
+                    {
+                        _folderCreateGate.Release();
+                    }
+                    continue;
                 }
                 _ensuredFolderIds[currentPath] = currentParentId;
             }
@@ -307,6 +333,9 @@ namespace PdmBridge.Core.Remote
             var clockTask = TryRefreshServerClockAsync(ct);
             var (allFiles, pages) = await ListFilesWithPagesAsync("trashed = false", DefaultFileFields, ct).ConfigureAwait(false);
             await clockTask.ConfigureAwait(false);
+            // Yol → klasör ID önbelleği en fazla bir tam listeleme aralığı (30 dk) yaşasın: başka bir bilgisayarın yaptığı
+            // klasör taşıma/yeniden adlandırma bu sürede yakalanır.
+            _ensuredFolderIds.Clear();
             LastTreeRawFileCount = allFiles.Count;
             LastTreePageCount = pages;
             return ReplaceTree(allFiles);
@@ -525,9 +554,36 @@ namespace PdmBridge.Core.Remote
                 return null;
 
             var segments = norm.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-            var currentParentId = _vaultRootFolderId;
 
-            for (int i = 0; i < segments.Length; i++)
+            // Hızlı yol: yol her klasör için ayrı bir Drive sorgusuyla yürünüyordu (arşiv yolu 7 ardışık istek = ~2 sn).
+            // Bilinen en derin ata klasörden başlanır; bulunamazsa önbellek bayat olabilir, baştan doğrulanarak tekrar yürünür.
+            int startIndex = 0;
+            var startParentId = _vaultRootFolderId;
+            var prefix = string.Empty;
+            for (int i = segments.Length - 2; i >= 0; i--)
+            {
+                var ancestor = string.Join("/", segments, 0, i + 1);
+                if (_ensuredFolderIds.TryGetValue(ancestor, out var cachedId))
+                {
+                    startIndex = i + 1;
+                    startParentId = cachedId;
+                    prefix = ancestor;
+                    break;
+                }
+            }
+
+            var result = await WalkPathAsync(segments, startIndex, startParentId, prefix, norm, ct).ConfigureAwait(false);
+            if (result == null && startIndex > 0)
+                result = await WalkPathAsync(segments, 0, _vaultRootFolderId, string.Empty, norm, ct).ConfigureAwait(false);
+            return result;
+        }
+
+        private async Task<RemoteItem?> WalkPathAsync(string[] segments, int startIndex, string startParentId, string prefix,
+            string norm, CancellationToken ct)
+        {
+            var currentParentId = startParentId;
+            var currentPath = prefix;
+            for (int i = startIndex; i < segments.Length; i++)
             {
                 bool isLast = i == segments.Length - 1;
                 var found = await FindChildAsync(currentParentId, segments[i], onlyFolder: !isLast, ct).ConfigureAwait(false);
@@ -536,6 +592,8 @@ namespace PdmBridge.Core.Remote
                 if (isLast)
                     return MapToRemoteItem(found, norm);
                 currentParentId = found.Id;
+                currentPath = currentPath.Length == 0 ? segments[i] : currentPath + "/" + segments[i];
+                _ensuredFolderIds[currentPath] = currentParentId;
             }
 
             return null;
@@ -590,6 +648,37 @@ namespace PdmBridge.Core.Remote
                 throw uploadProgress.Exception ?? new IOException("Drive dosya güncellemesi başarısız oldu.");
 
             return MapToRemoteItem(updateReq.ResponseBody, updateReq.ResponseBody.Name);
+        }
+
+        public async Task<RemoteItem?> CopyFileToPathAsync(
+            string sourceFileId,
+            string targetRelativePath,
+            WorkflowState state,
+            string revision,
+            int version,
+            string checkInByEmail,
+            CancellationToken ct)
+        {
+            var norm = VaultPathResolver.Normalize(targetRelativePath);
+            if (await GetFileByRelativePathAsync(norm, ct).ConfigureAwait(false) != null)
+                return null;
+
+            var folderPath = VaultPathResolver.Normalize(Path.GetDirectoryName(norm) ?? string.Empty);
+            var parentId = await EnsureFolderByPathAsync(folderPath, ct).ConfigureAwait(false);
+            var meta = new DriveFile
+            {
+                Name = Path.GetFileName(norm),
+                Parents = new List<string> { parentId },
+                AppProperties = BuildAppProperties(state, revision, version, checkInByEmail, null, null)
+            };
+
+            // Tekrar deneme yok: yanıt kaybolursa ikinci bir kopya doğardı; hata olursa çağıran yüklemeye geçer.
+            var req = _service.Files.Copy(meta, sourceFileId);
+            req.SupportsAllDrives = true;
+            req.Fields = DefaultFileFields;
+            var created = await req.ExecuteAsync(ct).ConfigureAwait(false)
+                          ?? throw new IOException($"Drive kopyası oluşturulamadı: {norm}");
+            return MapToRemoteItem(created, norm);
         }
 
         public async Task<RemoteItem> CreateOrUpdateFileByPathAsync(
@@ -937,29 +1026,28 @@ namespace PdmBridge.Core.Remote
         {
             var jsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
 
-            using (var ms1 = new MemoryStream(jsonBytes))
-            {
-                await CreateOrUpdateFileByPathAsync(
+            // Sürüme özel ve "latest" kopyaları birbirinden bağımsız: paralel yazılır (refs klasörü önce bir kez sağlanır ki
+            // iki yükleme aynı klasörü aynı anda oluşturmaya çalışmasın).
+            await EnsureFolderByPathAsync($"{_systemFolderName}/refs", ct).ConfigureAwait(false);
+            using var ms1 = new MemoryStream(jsonBytes);
+            using var ms2 = new MemoryStream(jsonBytes);
+            await Task.WhenAll(
+                CreateOrUpdateFileByPathAsync(
                     $"{_systemFolderName}/refs/{manifest.ParentFileId}_v{manifest.ParentVersion:D3}.json",
                     ms1,
                     WorkflowState.Calismada,
                     manifest.ParentRevision,
                     manifest.ParentVersion,
                     "system",
-                    ct).ConfigureAwait(false);
-            }
-
-            using (var ms2 = new MemoryStream(jsonBytes))
-            {
-                await CreateOrUpdateFileByPathAsync(
+                    ct),
+                CreateOrUpdateFileByPathAsync(
                     $"{_systemFolderName}/refs/{manifest.ParentFileId}_latest.json",
                     ms2,
                     WorkflowState.Calismada,
                     manifest.ParentRevision,
                     manifest.ParentVersion,
                     "system",
-                    ct).ConfigureAwait(false);
-            }
+                    ct)).ConfigureAwait(false);
         }
 
         public async Task RegisterUserAsync(UserIdentity user, CancellationToken ct)
@@ -1135,8 +1223,10 @@ namespace PdmBridge.Core.Remote
         {
             var req = _service.Files.Update(new DriveFile { Name = newName }, fileId);
             req.SupportsAllDrives = true;
-            req.Fields = "id,name";
-            await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            req.Fields = "id,name,mimeType";
+            var renamed = await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            if (string.Equals(renamed?.MimeType, FolderMimeType, StringComparison.Ordinal))
+                _ensuredFolderIds.Clear(); // yeniden adlandırılan klasör: yol → ID önbelleği bayatlar
         }
 
         public async Task<RemoteItem> UploadAsGoogleSheetAsync(string folderPath, string name, byte[] xlsx, CancellationToken ct)
@@ -1183,7 +1273,7 @@ namespace PdmBridge.Core.Remote
         {
             var getReq = _service.Files.Get(fileId);
             getReq.SupportsAllDrives = true;
-            getReq.Fields = "id,parents";
+            getReq.Fields = "id,parents,mimeType";
             var current = await ExecuteWithRetryAsync(() => getReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
             if (current == null)
                 return;
@@ -1205,6 +1295,10 @@ namespace PdmBridge.Core.Remote
             updateReq.Fields = "id,parents";
 
             await ExecuteWithRetryAsync(() => updateReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
+            // Taşınan bir klasörse yol → ID önbelleği bayatlar. Dosya taşımalarında temizlenmez: paralel klasör geçişinde
+            // önbellek boşalırsa aynı hedef klasör iki kez oluşturulabilirdi.
+            if (string.Equals(current.MimeType, FolderMimeType, StringComparison.Ordinal))
+                _ensuredFolderIds.Clear();
         }
 
         private async Task<DriveFile?> FindChildAsync(string parentId, string name, bool onlyFolder, CancellationToken ct)

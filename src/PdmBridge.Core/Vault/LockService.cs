@@ -228,17 +228,24 @@ namespace PdmBridge.Core.Vault
                 }
             }
 
-            // 3) Kilitleri bırak.
-            foreach (var l in myLocks)
-                await _remote.DeleteLockAsync(l.LockId, ct).ConfigureAwait(false);
-
-            // 4) Temiz Drive sürümünü yerine koy ve salt-okunur yap.
+            // 3) Temiz Drive sürümünü yerine koy ve salt-okunur yap. Kilitten ÖNCE: dosya SOLIDWORKS'te açıksa burada
+            //    durulur ve kilit sende kalır (önceden kilit bırakılıp değiştirilmiş dosya "senkron" görünüyordu).
             if (remoteItem != null)
             {
                 if (File.Exists(fullPath))
                 {
-                    SyncEngine.SetFileReadOnly(fullPath, false);
-                    File.Delete(fullPath);
+                    try
+                    {
+                        SyncEngine.SetFileReadOnly(fullPath, false);
+                        File.Delete(fullPath);
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        try { File.Delete(tempPath); } catch (Exception) { /* geçici dosya: bir sonraki denemede silinir */ }
+                        throw new IOException(
+                            $"'{Path.GetFileName(fullPath)}' başka bir program (ör. SOLIDWORKS) tarafından açık. Dosyayı kapatıp " +
+                            "Undo Check-out'u tekrar deneyin; check-out sizde kalmaya devam ediyor.", ex);
+                    }
                 }
                 File.Move(tempPath, fullPath);
                 SyncEngine.SetFileReadOnly(fullPath, true);
@@ -253,6 +260,10 @@ namespace PdmBridge.Core.Vault
                 vf.LocalMtimeTicks = fi.LastWriteTimeUtc.Ticks;
                 vf.Size = fi.Length;
             }
+
+            // 4) Kilitleri bırak.
+            foreach (var l in myLocks)
+                await _remote.DeleteLockAsync(l.LockId, ct).ConfigureAwait(false);
 
             vf.LockId = string.Empty;
             vf.LockOwnerEmail = string.Empty;

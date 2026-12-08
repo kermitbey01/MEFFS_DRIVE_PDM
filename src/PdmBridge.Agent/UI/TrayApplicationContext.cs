@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Drawing;
 using System.Threading;
 using System.Windows.Forms;
@@ -51,11 +53,29 @@ namespace PdmBridge.Agent.UI
             };
             _trayIcon.DoubleClick += (_, __) => ShowExplorer();
 
+            // Toplu senkronda (ör. klasör geçişi, yüzlerce dosya) her dosya için ayrı balon çıkıyordu. 1,5 sn içinde gelenler
+            // tek balonda birleştirilir.
+            var pendingBalloons = new List<string>();
+            var balloonTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            balloonTimer.Tick += (_, __) =>
+            {
+                balloonTimer.Stop();
+                if (pendingBalloons.Count == 0)
+                    return;
+                var text = pendingBalloons.Count == 1
+                    ? pendingBalloons[0]
+                    : string.Join("\n", pendingBalloons.Take(3)) +
+                      (pendingBalloons.Count > 3 ? $"\n… ve {pendingBalloons.Count - 3} bildirim daha" : string.Empty);
+                pendingBalloons.Clear();
+                _trayIcon.ShowBalloonTip(3500, "PDM Drive Bridge", text, ToolTipIcon.Info);
+            };
             _runtime.NotificationRaised += (_, msg) =>
             {
                 _uiSyncContext.Post(__ =>
                 {
-                    _trayIcon.ShowBalloonTip(3500, "PDM Drive Bridge", msg, ToolTipIcon.Info);
+                    pendingBalloons.Add(msg);
+                    if (!balloonTimer.Enabled)
+                        balloonTimer.Start();
                 }, null);
             };
 

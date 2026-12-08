@@ -40,24 +40,80 @@ namespace PdmBridge.Core.Vault
             string userEmail,
             CancellationToken ct)
         {
-            var archivePath = _pathResolver.GetVersionArchiveFilePath(workingRelativePath, version, revision);
+            // Var olan bir arşiv kopyasının üzerine asla yazılmaz (o sürüm kalıcı olarak kaybolurdu): ilk boş yuva kullanılır.
+            var basePath = _pathResolver.GetVersionArchiveFilePath(workingRelativePath, version, revision);
+            for (int slot = 1; slot <= MaxArchiveSlots; slot++)
+            {
+                var archivePath = ArchiveSlotPath(basePath, slot);
+                if (await _remote.GetFileByRelativePathAsync(archivePath, ct).ConfigureAwait(false) == null)
+                    return await UploadSnapshotAsync(archivePath, contentStream, state, revision, version, userEmail, ct).ConfigureAwait(false);
+            }
+            throw new IOException($"Sürüm arşivi için boş yer bulunamadı: {basePath}");
+        }
+
+        /// <summary>
+        /// Check-in'de yeni yüklenen çalışma dosyasının arşiv kopyası: önce Drive'ın sunucu tarafı kopyası denenir (aynı
+        /// içeriği ikinci kez yüklemek check-in süresini ikiye katlıyordu). Kopya olmazsa (hedef zaten var / hata) eski
+        /// yönteme, yerel dosyanın yüklenmesine düşülür.
+        /// </summary>
+        public async Task<VersionArchiveResult> SaveVersionSnapshotFromRemoteAsync(
+            string workingRelativePath,
+            string sourceFileId,
+            Func<Stream> openLocalContent,
+            WorkflowState state,
+            string revision,
+            int version,
+            string userEmail,
+            CancellationToken ct)
+        {
+            var basePath = _pathResolver.GetVersionArchiveFilePath(workingRelativePath, version, revision);
+            for (int attempt = 1; attempt <= MaxArchiveSlots; attempt++)
+            {
+                var archivePath = ArchiveSlotPath(basePath, attempt);
+                try
+                {
+                    var copy = await _remote.CopyFileToPathAsync(sourceFileId, archivePath, state, revision, version, userEmail, ct)
+                        .ConfigureAwait(false);
+                    if (copy != null)
+                        return new VersionArchiveResult { ArchiveFileId = copy.FileId, ArchiveRelativePath = archivePath };
+                    // null: bu yolda zaten bir arşiv kopyası var (ör. yönetici sürüm numarasını geri aldı). Üzerine yazmak
+                    // o eski sürümü kalıcı olarak silerdi: bir sonraki boş yuvaya geçilir.
+                    Diagnostics.PdmLog.Warn($"Arşiv yolu dolu, yeni yuva kullanılıyor: {archivePath}");
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException))
+                {
+                    Diagnostics.PdmLog.Warn($"Arşiv kopyası Drive'da kopyalanamadı, yükleniyor: {archivePath}", ex);
+                    var existing = await _remote.GetFileByRelativePathAsync(archivePath, ct).ConfigureAwait(false);
+                    if (existing != null)
+                        continue;
+                    using var stream = openLocalContent();
+                    return await UploadSnapshotAsync(archivePath, stream, state, revision, version, userEmail, ct).ConfigureAwait(false);
+                }
+            }
+            throw new IOException($"Sürüm arşivi için boş yer bulunamadı: {basePath}");
+        }
+
+        private const int MaxArchiveSlots = 20;
+
+        /// <summary>1: normal yol (…/v003_R00/ad); 2+: …/v003_R00_2/ad — aynı sürüm numarası ikinci kez kullanılırsa.</summary>
+        internal static string ArchiveSlotPath(string basePath, int slot)
+        {
+            if (slot <= 1)
+                return basePath;
+            var norm = VaultPathResolver.Normalize(basePath);
+            var name = Path.GetFileName(norm);
+            var dir = norm.Substring(0, Math.Max(0, norm.Length - name.Length)).TrimEnd('/');
+            return $"{dir}_{slot}/{name}";
+        }
+
+        private async Task<VersionArchiveResult> UploadSnapshotAsync(string archivePath, Stream contentStream, WorkflowState state,
+            string revision, int version, string userEmail, CancellationToken ct)
+        {
             if (contentStream.CanSeek)
                 contentStream.Position = 0;
-
-            var item = await _remote.CreateOrUpdateFileByPathAsync(
-                archivePath,
-                contentStream,
-                state,
-                revision,
-                version,
-                userEmail,
-                ct).ConfigureAwait(false);
-
-            return new VersionArchiveResult
-            {
-                ArchiveFileId = item.FileId,
-                ArchiveRelativePath = archivePath
-            };
+            var item = await _remote.CreateOrUpdateFileByPathAsync(archivePath, contentStream, state, revision, version, userEmail, ct)
+                .ConfigureAwait(false);
+            return new VersionArchiveResult { ArchiveFileId = item.FileId, ArchiveRelativePath = archivePath };
         }
 
         public async Task DownloadVersionToFileAsync(

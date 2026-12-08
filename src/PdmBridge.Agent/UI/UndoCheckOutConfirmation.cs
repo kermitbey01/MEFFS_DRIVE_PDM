@@ -28,7 +28,7 @@ namespace PdmBridge.Agent.UI
             var result = owner == null
                 ? MessageBox.Show(text, "PDM Bridge — Undo Check-out Onayı", MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
-                : MessageBox.Show(owner, text, "PDM Bridge — Undo Check-out Onayı", MessageBoxButtons.YesNo,
+                : MessageBox.Show(UiOwner.Of(owner), text, "PDM Bridge — Undo Check-out Onayı", MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
 
             return result == DialogResult.Yes;

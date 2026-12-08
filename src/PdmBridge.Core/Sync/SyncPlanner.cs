@@ -138,14 +138,40 @@ namespace PdmBridge.Core.Sync
                     continue;
                 }
 
-                bool localModifiedSinceBase = db != null &&
-                                              !string.IsNullOrEmpty(db.Md5) &&
+                // Yerel kayıt yok ya da kayıt "henüz kasada değil" (FileId boş): elimizde ortak bir taban yok.
+                // Olabilecekler: state.db silindi/yeniden kurulum, ya da başka biri aynı yola aynı adla dosya ekledi.
+                // İçerik aynıysa dosya benimsenir (indirme gereksiz); farklıysa Drive'dakini sessizce yazmak yerel işi
+                // silerdi → çakışma (kullanıcı hangisinin kalacağını seçer).
+                bool hasBaseline = db != null && !string.IsNullOrEmpty(db.FileId);
+                if (!hasBaseline)
+                {
+                    updated.BaseRevisionId = remoteRevId;
+                    bool sameContent = !string.IsNullOrEmpty(remote.Md5Checksum) &&
+                                       string.Equals(local.Md5, remote.Md5Checksum, StringComparison.OrdinalIgnoreCase);
+                    if (!sameContent && !string.IsNullOrEmpty(remote.Md5Checksum) && !string.IsNullOrEmpty(local.Md5))
+                    {
+                        updated.Status = LocalSyncStatus.Conflict;
+                        actions.Add(new SyncAction
+                        {
+                            Type = SyncActionType.Conflict,
+                            RelativePath = relPath,
+                            Remote = remote,
+                            UpdatedVaultFile = updated,
+                            Reason = "Yerel dosya kasadaki aynı adlı dosyadan farklı (yerelde eşleşen kayıt yok)."
+                        });
+                        continue;
+                    }
+                }
+
+                bool localModifiedSinceBase = hasBaseline &&
+                                              !string.IsNullOrEmpty(db!.Md5) &&
                                               !string.IsNullOrEmpty(local.Md5) &&
                                               !string.Equals(local.Md5, db.Md5, StringComparison.OrdinalIgnoreCase);
 
-                bool remoteChangedSinceBase = db == null ||
-                                              (!string.Equals(remoteRevId, db.BaseRevisionId, StringComparison.Ordinal) &&
-                                               !string.Equals(remote.Md5Checksum, db.Md5, StringComparison.OrdinalIgnoreCase));
+                bool remoteChangedSinceBase = hasBaseline
+                    ? !string.Equals(remoteRevId, db!.BaseRevisionId, StringComparison.Ordinal) &&
+                      !string.Equals(remote.Md5Checksum, db.Md5, StringComparison.OrdinalIgnoreCase)
+                    : !string.Equals(local.Md5, remote.Md5Checksum, StringComparison.OrdinalIgnoreCase);
 
                 if (localModifiedSinceBase && !lockedByMe)
                 {
@@ -197,7 +223,20 @@ namespace PdmBridge.Core.Sync
                 updated.Status = lockedByMe
                     ? LocalSyncStatus.CheckedOutByMe
                     : (lockedByOther ? LocalSyncStatus.CheckedOutByOther : LocalSyncStatus.Synced);
-                updated.Md5 = local.Md5;
+                if (localModifiedSinceBase)
+                {
+                    // Check-out'taki dosya düzenlenmiş: Md5 taban (kasadaki) içerik olarak kalmalı. Yerel MD5 yazılırsa
+                    // kilit check-in/undo dışında düşünce (ör. yönetici kilidi kaldırdı) değişiklik "yok" sayılır ve Drive'a
+                    // gelen bir sonraki sürüm yerel işi yedeksiz ezerdi. Değişme zamanı da tabanınki kalır ki tarama
+                    // önbelleği bu dosyanın MD5'ini her seferinde yeniden hesaplasın.
+                    updated.Md5 = db!.Md5;
+                    updated.LocalMtimeTicks = db.LocalMtimeTicks;
+                    updated.Size = db.Size;
+                }
+                else
+                {
+                    updated.Md5 = local.Md5;
+                }
 
                 if (shouldBeEditable && local.IsReadOnly)
                 {

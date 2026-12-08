@@ -309,7 +309,9 @@ namespace PdmBridge.Agent.UI
         private void Render(bool reloadThumbnail)
         {
             var f = _file;
-            if (f == null)
+            // Açıklama düzenleme vb. await'ten dönülürken pencere kapanmış olabilir: kapanan formun tabloları
+            // sütunsuz kalır ve satır eklemek InvalidOperationException fırlatıyordu.
+            if (f == null || IsDisposed || Disposing)
                 return;
 
             _btnBack.Enabled = _back.Count > 0;
@@ -603,14 +605,14 @@ namespace PdmBridge.Agent.UI
                 return;
             if (!v.HasArchive)
             {
-                MessageBox.Show(this, $"v{v.Version} sürümünün Drive'da kopyası yok; açılamaz.", "PDM Bridge",
+                MessageBox.Show(UiOwner.Of(this), $"v{v.Version} sürümünün Drive'da kopyası yok; açılamaz.", "PDM Bridge",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
             if (FileUsageQuery.HasChildren(f.RelativePath))
             {
-                var ok = MessageBox.Show(this,
+                var ok = MessageBox.Show(UiOwner.Of(this),
                     $"{Path.GetFileName(f.RelativePath)} v{v.Version}, o tarihteki alt parçalarıyla birlikte ayrı bir klasöre indirilip açılacak (salt-okunur).\n\n" +
                     "SOLIDWORKS aynı adlı dosyalardan yalnızca birini açabilir: bu montajın ya da parçalarının güncel hali " +
                     "SOLIDWORKS'te açıksa önce kapatın, yoksa güncel hali gösterilir.\n\nDevam edilsin mi?",
@@ -632,7 +634,7 @@ namespace PdmBridge.Agent.UI
             {
                 PdmLog.Error($"Geçmiş sürüm açılamadı: {f.RelativePath} v{v.Version}", ex);
                 _versionsStatus.Text = string.Empty;
-                MessageBox.Show(this, $"v{v.Version} açılamadı:\n\n{ex.Message}", "PDM Bridge",
+                MessageBox.Show(UiOwner.Of(this), $"v{v.Version} açılamadı:\n\n{ex.Message}", "PDM Bridge",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally
@@ -698,7 +700,7 @@ namespace PdmBridge.Agent.UI
                 return;
             if (r.File == null)
             {
-                MessageBox.Show(this, $"{r.RelativePath}\n\nBu dosya kasada kayıtlı değil (silinmiş ya da hiç check-in yapılmamış).",
+                MessageBox.Show(UiOwner.Of(this), $"{r.RelativePath}\n\nBu dosya kasada kayıtlı değil (silinmiş ya da hiç check-in yapılmamış).",
                     "PDM Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }

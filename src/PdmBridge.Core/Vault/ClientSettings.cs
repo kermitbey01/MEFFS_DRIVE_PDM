@@ -93,30 +93,28 @@ namespace PdmBridge.Core.Vault
         public static ClientSettings LoadOrCreate()
         {
             var path = DefaultSettingsFilePath;
-            ClientSettings settings;
-            if (File.Exists(path))
+            // Ana dosya okunamazsa (yarıda kalmış yazma, disk hatası) son sağlam kopyadan devam edilir. Varsayılanlara
+            // düşmek kasa yolunu ve güvenilen yönetici anahtarını sessizce sıfırlıyordu (imza koruması da sıfırlanırdı).
+            var settings = TryRead(path) ?? TryRead(path + ".bak");
+            // İlk açılış (kurulumdan hemen sonra): ayar dosyası hiç yok. Bu durumda paketteki varsayılan kasa yolu,
+            // sınıfın kendi varsayılanının (C:\PDMBridge\Kasa) yerine geçer.
+            bool isFirstRun = settings == null && !File.Exists(path) && !File.Exists(path + ".bak");
+            if (settings == null)
             {
-                try
-                {
-                    var json = File.ReadAllText(path);
-                    settings = JsonSerializer.Deserialize<ClientSettings>(json) ?? new ClientSettings();
-                }
-                catch (Exception ex)
-                {
-                    PdmLog.Error($"İstemci ayarları okunamadı, varsayılanlar kullanılıyor: {path}", ex);
-                    settings = new ClientSettings();
-                }
-            }
-            else
-            {
+                if (File.Exists(path))
+                    PdmLog.Error($"İstemci ayarları ve yedeği okunamadı, varsayılanlar kullanılıyor: {path}");
                 settings = new ClientSettings();
             }
+            else if (File.Exists(path) && TryRead(path) == null)
+            {
+                PdmLog.Warn($"İstemci ayarları bozuktu; son sağlam yedekten yüklendi: {path}.bak");
+            }
 
-            ApplyBundledTeamConfigIfPresent(settings);
+            ApplyBundledTeamConfigIfPresent(settings, isFirstRun);
             return settings;
         }
 
-        private static void ApplyBundledTeamConfigIfPresent(ClientSettings settings)
+        private static void ApplyBundledTeamConfigIfPresent(ClientSettings settings, bool isFirstRun)
         {
             try
             {
@@ -138,7 +136,7 @@ namespace PdmBridge.Core.Vault
                             settings.OAuthClientId = bundle.OAuthClientId;
                         if (string.IsNullOrWhiteSpace(settings.OAuthClientSecret) && !string.IsNullOrWhiteSpace(bundle.OAuthClientSecret))
                             settings.OAuthClientSecret = bundle.OAuthClientSecret;
-                        if (string.IsNullOrWhiteSpace(settings.LocalVaultPath) && !string.IsNullOrWhiteSpace(bundle.DefaultLocalVaultPath))
+                        if ((isFirstRun || string.IsNullOrWhiteSpace(settings.LocalVaultPath)) && !string.IsNullOrWhiteSpace(bundle.DefaultLocalVaultPath))
                             settings.LocalVaultPath = bundle.DefaultLocalVaultPath;
                         if (string.IsNullOrWhiteSpace(settings.TrustedAdminPublicKeyXml) && !string.IsNullOrWhiteSpace(bundle.TrustedAdminPublicKeyXml))
                             settings.TrustedAdminPublicKeyXml = bundle.TrustedAdminPublicKeyXml;
@@ -175,11 +173,39 @@ namespace PdmBridge.Core.Vault
             File.WriteAllText(targetFilePath, json);
         }
 
+        private static ClientSettings? TryRead(string path)
+        {
+            try
+            {
+                return File.Exists(path) ? JsonSerializer.Deserialize<ClientSettings>(File.ReadAllText(path)) : null;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+            {
+                PdmLog.Warn($"İstemci ayar dosyası okunamadı: {path}", ex);
+                return null;
+            }
+        }
+
+        private static readonly object SaveGate = new object();
+
+        /// <summary>
+        /// Atomik kayıt: önce geçici dosyaya yazılır, sonra yer değiştirilir (eski sağlam hali .bak olarak kalır).
+        /// Doğrudan üzerine yazarken kesinti olursa dosya yarım kalıyor ve bir sonraki açılışta tüm ayarlar kayboluyordu.
+        /// </summary>
         public void Save()
         {
             Directory.CreateDirectory(DefaultAppDataFolder);
             var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(DefaultSettingsFilePath, json);
+            var path = DefaultSettingsFilePath;
+            var tmp = path + ".tmp";
+            lock (SaveGate)
+            {
+                File.WriteAllText(tmp, json);
+                if (File.Exists(path))
+                    File.Replace(tmp, path, path + ".bak", ignoreMetadataErrors: true);
+                else
+                    File.Move(tmp, path);
+            }
         }
 
         public static string? CheckGoogleDriveDesktopConflict(string localVaultPath)

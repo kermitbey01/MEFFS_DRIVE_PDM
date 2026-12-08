@@ -58,7 +58,14 @@ namespace PdmBridge.Core.Auth
                 PdmLog.Warn("DPAPI kullanılamadı; OAuth token ŞİFRESİZ saklanıyor.", ex);
                 stored = raw;
             }
-            File.WriteAllBytes(GetFilePath(key), stored);
+            // Atomik: yarım yazılmış token dosyası bir sonraki açılışta girişi tamamen engelliyordu.
+            var path = GetFilePath(key);
+            var tmp = path + ".tmp";
+            File.WriteAllBytes(tmp, stored);
+            if (File.Exists(path))
+                File.Replace(tmp, path, null, ignoreMetadataErrors: true);
+            else
+                File.Move(tmp, path);
             return Task.CompletedTask;
         }
 
@@ -90,8 +97,17 @@ namespace PdmBridge.Core.Auth
             }
 
             var json = Encoding.UTF8.GetString(raw);
-            var obj = JsonSerializer.Deserialize<T>(json);
-            return Task.FromResult(obj!);
+            try
+            {
+                var obj = JsonSerializer.Deserialize<T>(json);
+                return Task.FromResult(obj!);
+            }
+            catch (JsonException ex)
+            {
+                // Bozuk token: yok sayılır, kullanıcı yeniden Google ile giriş yapar (eskiden giriş hiç açılmıyordu).
+                PdmLog.Warn($"OAuth token dosyası bozuk, yeniden giriş istenecek: {Path.GetFileName(path)}", ex);
+                return Task.FromResult<T>(default!);
+            }
         }
 
         public Task ClearAsync()

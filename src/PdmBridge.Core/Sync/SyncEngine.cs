@@ -99,6 +99,34 @@ namespace PdmBridge.Core.Sync
         /// </summary>
         public void MarkLocksDirty() => _locksDirty = true;
 
+        // Olay aboneleri (arayüz) hata verirse senkronun kendisi "başarısız" sayılmamalı: kapanmakta olan bir pencerenin
+        // BeginInvoke hatası RunFullSync'in catch bloğuna düşüp uygulamayı çevrimdışı gösteriyordu. Her abone ayrı korunur.
+        private void RaiseSyncCompleted(SyncSummary summary) =>
+            RaiseSafely(SyncCompleted, h => ((EventHandler<SyncSummary>)h)(this, summary), "SyncCompleted");
+
+        private void RaiseNotification(string message) =>
+            RaiseSafely(NotificationRaised, h => ((EventHandler<string>)h)(this, message), "NotificationRaised");
+
+        private void RaiseConnectivity(bool online) =>
+            RaiseSafely(ConnectivityChanged, h => ((EventHandler<bool>)h)(this, online), "ConnectivityChanged");
+
+        private static void RaiseSafely(Delegate? handlers, Action<Delegate> call, string name)
+        {
+            if (handlers == null)
+                return;
+            foreach (var h in handlers.GetInvocationList())
+            {
+                try
+                {
+                    call(h);
+                }
+                catch (Exception ex)
+                {
+                    PdmLog.Warn($"{name} olay işleyicisi hata verdi (senkron etkilenmedi).", ex);
+                }
+            }
+        }
+
         public async Task<SyncSummary> RunFullSyncAsync(CancellationToken ct)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -127,7 +155,7 @@ namespace PdmBridge.Core.Sync
                             ? "⚠️ Drive'daki vault.json eski imza biçiminde (tüm ayarları kapsamıyor) ve reddedildi. Yöneticinin ayarları bir kez yeniden kaydetmesi gerekiyor."
                             : "🚨 GÜVENLİK UYARISI: Drive'daki vault.json (rol ve klasör ayarları) Yönetici imzası olmadan değiştirilmiş! Yetkisiz değişiklik reddedildi.";
                         PdmLog.Warn($"vault.json imza doğrulaması başarısız (imza sürümü {remoteCfg.SignatureVersion}).");
-                        NotificationRaised?.Invoke(this, msg);
+                        RaiseNotification(msg);
                     }
                     else
                     {
@@ -168,10 +196,10 @@ namespace PdmBridge.Core.Sync
                             $"ağaç+kilitler {treeAndLocksMs - configAndTokenMs}, yerel+uygulama {sw.ElapsedMilliseconds - treeAndLocksMs}).");
 
                 SetOfflineState(false);
-                SyncCompleted?.Invoke(this, summary);
+                RaiseSyncCompleted(summary);
                 return summary;
             }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
+            catch (Exception ex) when (!IsRequestedCancellation(ex, ct))
             {
                 PdmLog.Error("Tam senkron başarısız.", ex);
                 SetOfflineState(true);
@@ -180,7 +208,7 @@ namespace PdmBridge.Core.Sync
                     IsOffline = true,
                     ErrorMessage = ex.Message
                 };
-                SyncCompleted?.Invoke(this, errSummary);
+                RaiseSyncCompleted(errSummary);
                 return errSummary;
             }
             finally
@@ -230,10 +258,10 @@ namespace PdmBridge.Core.Sync
                 _db.SetMeta("lastSyncUtc", DateTime.UtcNow.ToString("O"));
 
                 SetOfflineState(false);
-                SyncCompleted?.Invoke(this, summary);
+                RaiseSyncCompleted(summary);
                 return summary;
             }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
+            catch (Exception ex) when (!IsRequestedCancellation(ex, ct))
             {
                 PdmLog.Error("Değişiklik sorgusu (poll) başarısız.", ex);
                 SetOfflineState(true);
@@ -242,13 +270,49 @@ namespace PdmBridge.Core.Sync
                     IsOffline = true,
                     ErrorMessage = ex.Message
                 };
-                SyncCompleted?.Invoke(this, errSummary);
+                RaiseSyncCompleted(errSummary);
                 return errSummary;
             }
             finally
             {
                 _syncMutex.Release();
             }
+        }
+
+        /// <summary>
+        /// Yalnızca bizim istediğimiz iptal "iptal"dir. HTTP zaman aşımı da TaskCanceledException (OperationCanceledException)
+        /// fırlatır; onu iptal sanıp yukarı kaçırmak arka plan senkron döngüsünü kalıcı olarak durduruyordu.
+        /// </summary>
+        private static bool IsRequestedCancellation(Exception ex, CancellationToken ct) =>
+            ex is OperationCanceledException && ct.IsCancellationRequested;
+
+        /// <summary>Dosya başka bir programda açık / erişilemiyor: tek dosyanın sorunu, senkronun tamamını düşürmemeli.</summary>
+        private static bool IsLocalFileAccessError(Exception ex) =>
+            ex is IOException || ex is UnauthorizedAccessException;
+
+        // Aynı dosya her poll'da tekrar tekrar bildirilmesin (SOLIDWORKS'te açık kaldığı sürece).
+        private readonly HashSet<string> _busyFilesNotified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private void ReportBusyFile(string relativePath, string what, Exception ex)
+        {
+            bool first;
+            lock (_busyFilesNotified)
+                first = _busyFilesNotified.Add(relativePath);
+            if (!first)
+            {
+                PdmLog.Debug($"{what} yine yapılamadı (dosya meşgul): {relativePath}: {ex.Message}");
+                return;
+            }
+            PdmLog.Warn($"{what} yapılamadı, bir sonraki senkronda tekrar denenecek: {relativePath}", ex);
+            RaiseNotification(
+                $"⚠️ {Path.GetFileName(relativePath)} güncellenemedi: dosya başka bir programda (ör. SOLIDWORKS) açık. " +
+                "Kapattığınızda otomatik güncellenecek.");
+        }
+
+        private void ClearBusyFile(string relativePath)
+        {
+            lock (_busyFilesNotified)
+                _busyFilesNotified.Remove(relativePath);
         }
 
         private async Task<IReadOnlyList<LockRecord>> RefreshLocksAsync(CancellationToken ct)
@@ -280,8 +344,29 @@ namespace PdmBridge.Core.Sync
                               string.Equals(activeLock.OwnerEmail, _currentUser.Email, StringComparison.OrdinalIgnoreCase);
 
             var fullLocalPath = GetFullLocalPath(norm);
+
+            // Yazılabilir yerel dosya (check-out edilip düzenlenmiş olabilir) Drive'dakinden farklıysa ezmeden önce yedekle:
+            // "Son sürümü al" kaydedilmemiş tasarım işini sessizce silmemeli.
+            string? backupPath = null;
+            if (File.Exists(fullLocalPath) && !new FileInfo(fullLocalPath).IsReadOnly)
+            {
+                var localMd5 = ComputeFileMd5(fullLocalPath);
+                if (string.IsNullOrEmpty(item.Md5Checksum) ||
+                    !string.Equals(localMd5, item.Md5Checksum, StringComparison.OrdinalIgnoreCase))
+                {
+                    backupPath = BuildConflictFilePath(fullLocalPath, _currentUser.EffectiveName);
+                    File.Copy(fullLocalPath, backupPath, overwrite: false);
+                    SetFileReadOnly(backupPath, false);
+                    PdmLog.Info($"Son sürümü al öncesi yerel dosya yedeklendi: {norm} -> {backupPath}");
+                }
+            }
+
             await DownloadFileToDiskAsync(item.FileId, fullLocalPath, editable: lockedByMe && item.State == WorkflowState.Calismada, ct)
                 .ConfigureAwait(false);
+            ClearBusyFile(norm);
+            if (backupPath != null)
+                RaiseNotification(
+                    $"{Path.GetFileName(norm)}: yerel değişiklikleriniz yedeklendi → {Path.GetFileName(backupPath)}");
 
             var fi = new FileInfo(fullLocalPath);
             var md5 = ComputeFileMd5(fullLocalPath);
@@ -330,24 +415,42 @@ namespace PdmBridge.Core.Sync
 
             _ = Task.Run(async () =>
             {
-                try
+                bool first = true;
+                while (!ct.IsCancellationRequested)
                 {
-                    await RunFullSyncAsync(ct).ConfigureAwait(false);
-                    while (!ct.IsCancellationRequested)
+                    try
                     {
+                        if (first)
+                        {
+                            first = false;
+                            await RunFullSyncAsync(ct).ConfigureAwait(false);
+                        }
                         var delaySec = Math.Max(5, _config.PollSeconds);
                         await Task.Delay(TimeSpan.FromSeconds(delaySec), ct).ConfigureAwait(false);
                         await PollChangesAsync(ct).ConfigureAwait(false);
                     }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    // Normal kapanış
-                }
-                catch (Exception ex)
-                {
-                    PdmLog.Error("Arka plan senkron döngüsü beklenmedik şekilde durdu.", ex);
-                    NotificationRaised?.Invoke(this, $"Arka plan senkronu durdu: {ex.Message}");
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        // Normal kapanış
+                        return;
+                    }
+                    catch (ObjectDisposedException) when (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Tek bir turun hatası döngüyü durdurmasın: bir sonraki turda yeniden denenir.
+                        PdmLog.Error("Arka plan senkron turu beklenmedik şekilde başarısız oldu; döngü devam ediyor.", ex);
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(Math.Max(5, _config.PollSeconds)), ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+                    }
                 }
             }, ct);
         }
@@ -404,6 +507,16 @@ namespace PdmBridge.Core.Sync
             using var downloadLimiter = new SemaphoreSlim(maxParallel, maxParallel);
 
             var downloadActions = actions.Where(a => a.Type == SyncActionType.Download).ToList();
+
+            // Drive'da taşınan / yeniden adlandırılan dosya: aynı FileId yeni yolda "indir", eski yolda "kaldır" olarak gelir.
+            // Eski yerel kopya değişmemişse (DeleteLocal yalnızca bu durumda üretilir) ve içeriği Drive'dakiyle aynıysa yeniden
+            // indirmek yerine yerelde taşınır (büyük montajlarda saniyeler/dakikalar kazandırır).
+            var moveSources = actions
+                .Where(a => a.Type == SyncActionType.DeleteLocal && !string.IsNullOrEmpty(a.UpdatedVaultFile.FileId))
+                .GroupBy(a => a.UpdatedVaultFile.FileId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+            int downloaded = 0;
             var downloadTasks = downloadActions.Select(async action =>
             {
                 await downloadLimiter.WaitAsync(ct).ConfigureAwait(false);
@@ -413,16 +526,35 @@ namespace PdmBridge.Core.Sync
                     bool editable = action.UpdatedVaultFile.Status == LocalSyncStatus.CheckedOutByMe &&
                                     action.UpdatedVaultFile.State == WorkflowState.Calismada;
 
-                    await DownloadFileToDiskAsync(action.UpdatedVaultFile.FileId, fullPath, editable, ct).ConfigureAwait(false);
+                    if (!(moveSources.TryGetValue(action.UpdatedVaultFile.FileId, out var source) &&
+                          TryMoveLocalInsteadOfDownload(source, action, fullPath, editable)))
+                    {
+                        await DownloadFileToDiskAsync(action.UpdatedVaultFile.FileId, fullPath, editable, ct).ConfigureAwait(false);
+                    }
 
                     var fi = new FileInfo(fullPath);
                     action.UpdatedVaultFile.Md5 = ComputeFileMd5(fullPath);
                     action.UpdatedVaultFile.LocalMtimeTicks = fi.LastWriteTimeUtc.Ticks;
                     action.UpdatedVaultFile.Size = fi.Length;
                     _db.UpsertFile(action.UpdatedVaultFile);
+                    ClearBusyFile(action.RelativePath);
+                    Interlocked.Increment(ref downloaded);
 
-                    NotificationRaised?.Invoke(this,
+                    RaiseNotification(
                         $"Güncellendi: {action.RelativePath} ({action.UpdatedVaultFile.FormattedRevVer})");
+                }
+                catch (Exception ex) when (IsLocalFileAccessError(ex))
+                {
+                    // Dosya SOLIDWORKS'te açık vb.: bir sonraki senkronda yeniden indirilir. Kayda yalnızca "Drive'da daha yeni
+                    // sürüm var" bilgisi yazılır (taban ve MD5 eski kalır): eklenti "Son sürümü al?" diye sorabilsin.
+                    ReportBusyFile(action.RelativePath, "İndirme", ex);
+                    var existing = _db.GetByRelativePath(action.RelativePath);
+                    if (existing != null && !string.IsNullOrEmpty(existing.FileId) &&
+                        !string.Equals(existing.RemoteRevisionId, action.UpdatedVaultFile.RemoteRevisionId, StringComparison.Ordinal))
+                    {
+                        existing.RemoteRevisionId = action.UpdatedVaultFile.RemoteRevisionId;
+                        _db.UpsertFile(existing);
+                    }
                 }
                 finally
                 {
@@ -431,10 +563,58 @@ namespace PdmBridge.Core.Sync
             });
 
             await Task.WhenAll(downloadTasks).ConfigureAwait(false);
-            summary.DownloadedCount = downloadActions.Count;
+            summary.DownloadedCount = downloaded;
 
             string? trashBatchFolder = null;
             foreach (var action in actions.Where(a => a.Type != SyncActionType.Download))
+            {
+                try
+                {
+                    trashBatchFolder = await ApplyNonDownloadActionAsync(action, summary, trashBatchFolder, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (IsLocalFileAccessError(ex))
+                {
+                    ReportBusyFile(action.RelativePath, action.Type.ToString(), ex);
+                }
+            }
+
+            return summary;
+        }
+
+        private bool TryMoveLocalInsteadOfDownload(SyncAction source, SyncAction download, string targetFullPath, bool editable)
+        {
+            var remoteMd5 = download.Remote?.Md5Checksum;
+            if (string.IsNullOrEmpty(remoteMd5) ||
+                !string.Equals(source.UpdatedVaultFile.Md5, remoteMd5, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var sourceFullPath = GetFullLocalPath(source.RelativePath);
+            if (!File.Exists(sourceFullPath) || File.Exists(targetFullPath))
+                return false;
+
+            try
+            {
+                // Kayıttaki MD5 eski olabilir: taşımadan önce diskteki içerik doğrulanır.
+                if (!string.Equals(ComputeFileMd5(sourceFullPath), remoteMd5, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                var dir = Path.GetDirectoryName(targetFullPath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+                SetFileReadOnly(sourceFullPath, false);
+                File.Move(sourceFullPath, targetFullPath);
+                SetFileReadOnly(targetFullPath, !editable);
+                PdmLog.Info($"Drive'da taşınan dosya yerelde taşındı (yeniden indirilmedi): {source.RelativePath} -> {download.RelativePath}");
+                return true;
+            }
+            catch (Exception ex) when (IsLocalFileAccessError(ex))
+            {
+                PdmLog.Debug($"Yerel taşıma yapılamadı, indirilecek: {source.RelativePath} -> {download.RelativePath}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private async Task<string?> ApplyNonDownloadActionAsync(SyncAction action, SyncSummary summary, string? trashBatchFolder, CancellationToken ct)
+        {
             {
                 var fullPath = GetFullLocalPath(action.RelativePath);
                 switch (action.Type)
@@ -442,14 +622,24 @@ namespace PdmBridge.Core.Sync
                     case SyncActionType.Conflict:
                     {
                         summary.ConflictCount++;
-                        if (ConflictHandler != null && File.Exists(fullPath) && ConflictHandler(action.RelativePath, action.Reason))
+                        if (ConflictHandler != null && File.Exists(fullPath) && ConflictHandler(action.RelativePath, action.Reason ?? string.Empty))
                         {
                             // Kullanıcı karar verecek (bilgisayardaki mi, kasadaki mi): dosyaya ve kayda dokunulmaz.
                             var existing = _db.GetByRelativePath(action.RelativePath);
-                            if (existing != null)
+                            if (existing != null && !string.IsNullOrEmpty(existing.FileId))
                             {
                                 existing.Status = LocalSyncStatus.Conflict;
                                 _db.UpsertFile(existing);
+                            }
+                            else
+                            {
+                                // Yerelde kayıt yok / kasada değil sanılıyordu: çakışma penceresinin iki seçeneği de Drive
+                                // kimliğine ihtiyaç duyar. Kayıt kasadaki dosyaya bağlanır; mtime 0: MD5 önbelleği yereldeki
+                                // farklı içeriği kasadakiyle aynı sanmasın.
+                                var linked = action.UpdatedVaultFile.Clone();
+                                linked.Status = LocalSyncStatus.Conflict;
+                                linked.LocalMtimeTicks = 0;
+                                _db.UpsertFile(linked);
                             }
                             break;
                         }
@@ -468,7 +658,7 @@ namespace PdmBridge.Core.Sync
                                 action.UpdatedVaultFile.LocalMtimeTicks = fi.LastWriteTimeUtc.Ticks;
                                 action.UpdatedVaultFile.BaseRevisionId = action.UpdatedVaultFile.RemoteRevisionId;
                             }
-                            NotificationRaised?.Invoke(this,
+                            RaiseNotification(
                                 $"Çakışma korundu: {Path.GetFileName(conflictPath)} oluşturuldu.");
                         }
                         _db.UpsertFile(action.UpdatedVaultFile);
@@ -487,7 +677,7 @@ namespace PdmBridge.Core.Sync
 
                             var trashedPath = MoveToLocalTrash(fullPath, action.RelativePath, trashBatchFolder);
                             PdmLog.Info($"Drive'da bulunamayan dosya .pdmtrash'e taşındı: {action.RelativePath} -> {trashedPath}");
-                            NotificationRaised?.Invoke(this,
+                            RaiseNotification(
                                 $"Drive'dan silinmiş: {Path.GetFileName(action.RelativePath)} → {VaultPathResolver.LocalTrashFolderName} klasörüne taşındı.");
                         }
                         _db.DeleteByRelativePath(action.RelativePath);
@@ -502,7 +692,7 @@ namespace PdmBridge.Core.Sync
                         {
                             summary.ConflictCount++;
                             PdmLog.Warn($"Drive'da bulunamayan dosya korunuyor: {action.RelativePath} — {action.Reason}");
-                            NotificationRaised?.Invoke(this, $"⚠️ {Path.GetFileName(action.RelativePath)}: {action.Reason}");
+                            RaiseNotification( $"⚠️ {Path.GetFileName(action.RelativePath)}: {action.Reason}");
                         }
                         _db.UpsertFile(action.UpdatedVaultFile);
                         break;
@@ -537,7 +727,7 @@ namespace PdmBridge.Core.Sync
                 }
             }
 
-            return summary;
+            return trashBatchFolder;
         }
 
         /// <summary>
@@ -594,19 +784,53 @@ namespace PdmBridge.Core.Sync
                 File.Delete(tempPath);
             }
 
-            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            try
             {
-                await _remote.DownloadAsync(fileId, fs, ct).ConfigureAwait(false);
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    await _remote.DownloadAsync(fileId, fs, ct).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                TryDeleteTemp(tempPath);
+                throw;
             }
 
             if (File.Exists(fullPath))
             {
-                SetFileReadOnly(fullPath, false);
-                File.Delete(fullPath);
+                try
+                {
+                    SetFileReadOnly(fullPath, false);
+                    File.Delete(fullPath);
+                }
+                catch (Exception ex) when (IsLocalFileAccessError(ex))
+                {
+                    TryDeleteTemp(tempPath);
+                    throw new IOException(
+                        $"'{Path.GetFileName(fullPath)}' başka bir program (ör. SOLIDWORKS) tarafından açık olduğu için güncellenemedi. " +
+                        "Dosyayı kapatıp tekrar deneyin.", ex);
+                }
             }
 
             File.Move(tempPath, fullPath);
             SetFileReadOnly(fullPath, !editable);
+        }
+
+        private static void TryDeleteTemp(string tempPath)
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    SetFileReadOnly(tempPath, false);
+                    File.Delete(tempPath);
+                }
+            }
+            catch (Exception ex) when (IsLocalFileAccessError(ex))
+            {
+                PdmLog.Debug($"Geçici dosya silinemedi: {tempPath}: {ex.Message}");
+            }
         }
 
         private IReadOnlyList<LocalDiskFile> ScanLocalFiles(IReadOnlyList<VaultFile> dbFiles)
@@ -643,7 +867,19 @@ namespace PdmBridge.Core.Sync
                 }
                 else
                 {
-                    md5 = ComputeFileMd5(filePath);
+                    try
+                    {
+                        md5 = ComputeFileMd5(filePath);
+                    }
+                    catch (Exception ex) when (IsLocalFileAccessError(ex))
+                    {
+                        // Başka bir program dosyayı okumaya bile kapatmış: bu turda son bilinen MD5 ile devam edilir;
+                        // hiç bilinmiyorsa dosya bu tur atlanır. Tek dosya yüzünden bütün senkron düşmemeli.
+                        PdmLog.Debug($"Yerel dosya okunamadı, bu tur atlanıyor: {rel}: {ex.Message}");
+                        if (cached == null || string.IsNullOrEmpty(cached.Md5))
+                            continue;
+                        md5 = cached.Md5;
+                    }
                 }
 
                 list.Add(new LocalDiskFile
@@ -701,7 +937,7 @@ namespace PdmBridge.Core.Sync
             if (IsOffline != offline)
             {
                 IsOffline = offline;
-                ConnectivityChanged?.Invoke(this, !offline);
+                RaiseConnectivity(!offline);
             }
         }
 
@@ -716,8 +952,12 @@ namespace PdmBridge.Core.Sync
             if (string.IsNullOrEmpty(safeUser))
                 safeUser = "user";
 
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-            return Path.Combine(dir, $"{nameNoExt}.conflict-{safeUser}-{stamp}{ext}");
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            // Aynı saniyede ikinci yedek (ör. işlem tekrar denendi) öncekinin üzerine yazmasın / "zaten var" hatası vermesin.
+            var path = Path.Combine(dir, $"{nameNoExt}.conflict-{safeUser}-{stamp}{ext}");
+            for (int i = 2; File.Exists(path); i++)
+                path = Path.Combine(dir, $"{nameNoExt}.conflict-{safeUser}-{stamp}-{i}{ext}");
+            return path;
         }
 
         public static void SetFileReadOnly(string fullPath, bool readOnly)
@@ -743,7 +983,9 @@ namespace PdmBridge.Core.Sync
         public void Dispose()
         {
             StopBackgroundLoop();
-            _syncMutex.Dispose();
+            // _syncMutex bilerek dispose edilmez: yeniden bağlanırken eski motor dispose edildiğinde hâlâ süren bir senkron veya
+            // IPC isteği semaforu bırakırken ObjectDisposedException alıyordu. AvailableWaitHandle kullanılmadığından
+            // SemaphoreSlim'in yönetilmeyen kaynağı yok.
         }
     }
 }

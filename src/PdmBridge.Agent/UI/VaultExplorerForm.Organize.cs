@@ -28,7 +28,7 @@ namespace PdmBridge.Agent.UI
                 return;
             if (_runtime.Remote == null || _runtime.SyncEngine == null || _runtime.SyncEngine.IsOffline)
             {
-                MessageBox.Show(this, "Taşımak için Drive bağlantısı gerekiyor (şu an çevrimdışı).", "Taşı",
+                MessageBox.Show(UiOwner.Of(this), "Taşımak için Drive bağlantısı gerekiyor (şu an çevrimdışı).", "Taşı",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -120,7 +120,7 @@ namespace PdmBridge.Agent.UI
 
             if (failed.Count > 0)
             {
-                MessageBox.Show(this,
+                MessageBox.Show(UiOwner.Of(this),
                     (moved.Count > 0 ? $"{moved.Count} dosya taşındı.\n\n" : string.Empty) +
                     "Taşınamayanlar:\n" + string.Join("\n", failed.Take(10)),
                     "Taşı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -141,14 +141,14 @@ namespace PdmBridge.Agent.UI
             var ext = Path.GetExtension(f.RelativePath).TrimStart('.').ToUpperInvariant();
             if (ext != "SLDPRT" && ext != "SLDASM")
             {
-                MessageBox.Show(this, "Yeniden adlandırma parça ve montajlar içindir; teknik resim, modeliyle birlikte adlandırılır.", title,
+                MessageBox.Show(UiOwner.Of(this), "Yeniden adlandırma parça ve montajlar içindir; teknik resim, modeliyle birlikte adlandırılır.", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             var remote = _runtime.Remote;
             if (remote == null || _runtime.SyncEngine == null || _runtime.SyncEngine.IsOffline)
             {
-                MessageBox.Show(this, "Yeniden adlandırmak için Drive bağlantısı gerekiyor (şu an çevrimdışı).", title,
+                MessageBox.Show(UiOwner.Of(this), "Yeniden adlandırmak için Drive bağlantısı gerekiyor (şu an çevrimdışı).", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -158,7 +158,7 @@ namespace PdmBridge.Agent.UI
             var early = FileRename.Check(f, "_kontrol." + ext, allPaths);
             if (early != null && !early.Contains("aynı"))
             {
-                MessageBox.Show(this, early, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(UiOwner.Of(this), early, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -187,7 +187,7 @@ namespace PdmBridge.Agent.UI
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show(this, "Parça numarası alınamadı:\n" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(UiOwner.Of(this), "Parça numarası alınamadı:\n" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                 }
@@ -197,13 +197,13 @@ namespace PdmBridge.Agent.UI
             var problem = FileRename.Check(f, newName, allPaths);
             if (problem != null)
             {
-                MessageBox.Show(this, problem, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), problem, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             var local = Path.Combine(_runtime.ClientSettings.LocalVaultPath, f.RelativePath.Replace('/', Path.DirectorySeparatorChar));
             if (IsOpenByAnotherProgram(local))
             {
-                MessageBox.Show(this, $"{oldName} açık (büyük olasılıkla SOLIDWORKS'te). Kapatıp tekrar deneyin.", title,
+                MessageBox.Show(UiOwner.Of(this), $"{oldName} açık (büyük olasılıkla SOLIDWORKS'te). Kapatıp tekrar deneyin.", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -226,14 +226,14 @@ namespace PdmBridge.Agent.UI
             bool renameDrawings = false;
             if (drawings.Count > 0)
             {
-                var ans = MessageBox.Show(this, summary + $"\n\nAynı adlı teknik resim de yeniden adlandırılsın mı?\n" +
+                var ans = MessageBox.Show(UiOwner.Of(this), summary + $"\n\nAynı adlı teknik resim de yeniden adlandırılsın mı?\n" +
                                                 string.Join("\n", drawings.Select(d => "  • " + Path.GetFileName(d.RelativePath))),
                     title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
                 if (ans == DialogResult.Cancel)
                     return;
                 renameDrawings = ans == DialogResult.Yes;
             }
-            else if (MessageBox.Show(this, summary + "\n\nDevam edilsin mi?", title, MessageBoxButtons.OKCancel,
+            else if (MessageBox.Show(UiOwner.Of(this), summary + "\n\nDevam edilsin mi?", title, MessageBoxButtons.OKCancel,
                          MessageBoxIcon.Question) != DialogResult.OK)
             {
                 return;
@@ -291,7 +291,7 @@ namespace PdmBridge.Agent.UI
                 SelectFileInGrid(newPath);
             SetActionStatus(newPath != null ? $"✔ Yeni ad: {Path.GetFileName(newPath)}" : null, TimeSpan.FromSeconds(15));
             if (errors.Count > 0)
-                MessageBox.Show(this, string.Join("\n", errors), title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(this), string.Join("\n", errors), title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         /// <summary>Kurala uymayan eski bir ad için seçim ekranının başlangıcı: takım ve tür klasöründen, açıklama eski addan.</summary>
@@ -413,13 +413,13 @@ namespace PdmBridge.Agent.UI
         {
             if (string.IsNullOrEmpty(f.FileId))
             {
-                MessageBox.Show(owner, "Bu dosya henüz kasaya yüklenmemiş. Açıklama ilk check-in sırasında girilebilir.", "Açıklama",
+                MessageBox.Show(UiOwner.Of(owner), "Bu dosya henüz kasaya yüklenmemiş. Açıklama ilk check-in sırasında girilebilir.", "Açıklama",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return null;
             }
             if (runtime.Remote == null || runtime.SyncEngine == null || runtime.SyncEngine.IsOffline)
             {
-                MessageBox.Show(owner, "Açıklamayı değiştirmek için Drive bağlantısı gerekiyor (şu an çevrimdışı).", "Açıklama",
+                MessageBox.Show(UiOwner.Of(owner), "Açıklamayı değiştirmek için Drive bağlantısı gerekiyor (şu an çevrimdışı).", "Açıklama",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return null;
             }
@@ -434,7 +434,7 @@ namespace PdmBridge.Agent.UI
             catch (Exception ex)
             {
                 PdmLog.Error($"Açıklama kaydedilemedi: {f.RelativePath}", ex);
-                MessageBox.Show(owner, "Açıklama kaydedilemedi:\n\n" + ex.Message, "Açıklama", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(UiOwner.Of(owner), "Açıklama kaydedilemedi:\n\n" + ex.Message, "Açıklama", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return null;
             }
         }
