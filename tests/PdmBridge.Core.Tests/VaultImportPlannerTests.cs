@@ -227,6 +227,40 @@ namespace PdmBridge.Core.Tests
             Assert.Null(item.FinalRelativePath);
         }
 
+        [Theory]
+        [InlineData(@"C:\Users\x\AppData\Local\Temp\swx9204\VC~~\Front Left WB Tie-Rod etüdü\Şasi part^Front Left WB Tie-Rod etüdü.SLDPRT", true)]
+        [InlineData(@"D:\Bir yer\VC~~\Asm\Part1^Asm.SLDPRT", true)]
+        [InlineData(@"Part1^Asm.SLDPRT", true)]
+        [InlineData(@"D:\Masaustu\Front Left Upright.SLDPRT", false)]
+        [InlineData(@"D:\Masaustu\Tuhaf^Ad.SLDPRT", false)] // geçici klasör dışında '^' içeren gerçek dosya
+        [InlineData("", false)]
+        public void Virtual_components_are_recognized(string path, bool expected)
+        {
+            Assert.Equal(expected, VaultImportPlanner.IsVirtualComponentPath(path));
+        }
+
+        [Fact]
+        public void Virtual_component_in_temp_folder_is_recognized()
+        {
+            var p = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "swx1", "Part1^Asm.SLDPRT");
+            Assert.True(VaultImportPlanner.IsVirtualComponentPath(p));
+        }
+
+        [Fact]
+        public void Virtual_components_are_not_planned_as_files()
+        {
+            const string top = @"D:\Masaustu\4 köşe.SLDASM";
+            const string sub = @"D:\Masaustu\Front Left WB Tie-Rod etüdü.SLDASM";
+            const string virt = @"C:\Users\x\AppData\Local\Temp\swx9204\VC~~\Front Left WB Tie-Rod etüdü\Şasi part^Front Left WB Tie-Rod etüdü.SLDPRT";
+            const string part = @"D:\Masaustu\Front Left Upright.SLDPRT";
+
+            var plan = VaultImportPlanner.BuildPlan(top, new[] { Src(sub, top), Src(virt, sub), Src(part, sub, virt) }, Ctx());
+
+            Assert.Null(plan.Find(virt));
+            Assert.Equal(3, plan.Items.Count);
+            Assert.Equal(new[] { sub }, plan.Find(part)!.ParentPaths);
+        }
+
         [Fact]
         public void In_vault_assembly_referencing_outside_part_is_blocked()
         {

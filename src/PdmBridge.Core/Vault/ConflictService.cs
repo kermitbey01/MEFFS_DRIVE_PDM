@@ -153,6 +153,7 @@ namespace PdmBridge.Core.Vault
         public async Task<(bool Success, string Message)> UseLocalAsync(string relativePath, CancellationToken ct)
         {
             var norm = VaultPathResolver.Normalize(relativePath);
+            using var operation = _db.Operations.Begin(norm);
             var info = await DescribeAsync(norm, ct).ConfigureAwait(false);
             if (!info.CanUseLocal)
                 return (false, info.UseLocalBlockedReason);
@@ -195,6 +196,7 @@ namespace PdmBridge.Core.Vault
         public async Task<(bool Success, string Message)> KeepRemoteAsync(string relativePath, CancellationToken ct)
         {
             var norm = VaultPathResolver.Normalize(relativePath);
+            using var operation = _db.Operations.Begin(norm);
             var vf = _db.GetByRelativePath(norm);
             if (vf == null || string.IsNullOrEmpty(vf.FileId))
                 return (false, "Dosya kasada değil.");

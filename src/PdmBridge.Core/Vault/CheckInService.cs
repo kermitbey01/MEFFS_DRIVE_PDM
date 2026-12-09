@@ -146,6 +146,9 @@ namespace PdmBridge.Core.Vault
         {
             var norm = VaultPathResolver.Normalize(relativePath);
             var fullLocalPath = Path.Combine(_localVaultRoot, norm.Replace('/', Path.DirectorySeparatorChar));
+            // Yükleme sürerken arka plan senkronu Drive'daki yeni sürümü görüp bunu çakışma sanmasın / eski kilit bilgisini
+            // kayda geri yazmasın.
+            using var operation = _db.Operations.Begin(norm);
 
             if (!File.Exists(fullLocalPath))
             {

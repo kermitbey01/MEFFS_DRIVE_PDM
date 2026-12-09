@@ -70,8 +70,12 @@ namespace PdmBridge.SwAddin.TaskPane
                 }
 
                 int tempIndex = 0;
-                string MapTarget(string swPath)
+                string? MapTarget(string swPath)
                 {
+                    // Sanal bileşen: montajıyla birlikte taşınır, SOLIDWORKS'ün kendi hedefi kalır.
+                    if (VaultImportPlanner.IsVirtualComponentPath(swPath))
+                        return null;
+
                     var item = Resolve(swPath);
                     if (item != null && item.Action == ImportAction.CopyToVault)
                         return plan.ToFullPath(item.FinalRelativePath!);
@@ -142,7 +146,7 @@ namespace PdmBridge.SwAddin.TaskPane
                     var referencing = plan.ToFullPath(item.FinalRelativePath!);
                     foreach (var stored in SwHostHelper.GetDirectDependencies(swAppObj, referencing, useSearchRules: false))
                     {
-                        if (copiedSet.Contains(stored))
+                        if (copiedSet.Contains(stored) || VaultImportPlanner.IsVirtualComponentPath(stored))
                             continue;
 
                         string? desired = null;
@@ -177,6 +181,8 @@ namespace PdmBridge.SwAddin.TaskPane
                                 (storedLinks.Count == 0 ? "(link yok)" : string.Join(" | ", storedLinks)));
                     foreach (var stored in storedLinks)
                     {
+                        if (VaultImportPlanner.IsVirtualComponentPath(stored))
+                            continue; // montajın içinde saklanır, dosya olarak aranmaz
                         if (stored.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase))
                             result.Errors.Add($"{Path.GetFileName(referencing)} hâlâ geçici klasöre bağlı: {Path.GetFileName(stored)}");
                         else if (!File.Exists(stored))

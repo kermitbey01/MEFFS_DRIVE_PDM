@@ -110,7 +110,9 @@ namespace PdmBridge.SwAddin.Interop
                     for (int i = 1; i < arr.Length; i += 2)
                     {
                         var depPath = arr.GetValue(i)?.ToString();
-                        if (!string.IsNullOrWhiteSpace(depPath) && File.Exists(depPath) && seen.Add(depPath!))
+                        // Sanal bileşenler montajın içinde; geçici klasördeki kopyaları ayrı dosya gibi gösterilmez/check-in edilmez.
+                        if (!string.IsNullOrWhiteSpace(depPath) && File.Exists(depPath) &&
+                            !PdmBridge.Core.Vault.VaultImportPlanner.IsVirtualComponentPath(depPath) && seen.Add(depPath!))
                             result.Add(depPath!);
                     }
                 }
@@ -245,8 +247,10 @@ namespace PdmBridge.SwAddin.Interop
         /// Açık bir belge için SOLIDWORKS Pack and Go çalıştırır: belgenin ve tüm referanslarının kopyasını, her biri için
         /// <paramref name="mapTarget"/>'in verdiği tam yola kaydeder; kopyalardaki linkler yeni yollara göre güncellenir.
         /// Pack and Go'nun listelediği belge yolları <paramref name="documentNames"/> ile döner.
+        /// <paramref name="mapTarget"/> null dönerse o belge için SOLIDWORKS'ün kendi önerdiği hedef korunur
+        /// (sanal bileşenler: montajın içinde saklanır, ayrı bir yol verilirse SetDocumentSaveToNames tüm listeyi reddeder).
         /// </summary>
-        public static int[] RunPackAndGo(object swAppObj, string docPath, Func<string, string> mapTarget, out List<string> documentNames)
+        public static int[] RunPackAndGo(object swAppObj, string docPath, Func<string, string?> mapTarget, out List<string> documentNames)
         {
             WarnIfOffUiThread(nameof(RunPackAndGo));
             documentNames = new List<string>();
@@ -277,12 +281,44 @@ namespace PdmBridge.SwAddin.Interop
             if (documentNames.Count == 0)
                 throw new InvalidOperationException("Pack and Go belge listesi boş geldi.");
 
-            var targets = documentNames.Select(mapTarget).ToArray();
+            // SOLIDWORKS'ün önerdiği hedefler (sanal bileşenler için olduğu gibi bırakılır).
+            string[]? defaults = null;
+            try
+            {
+                if (pg.GetDocumentSaveToNames(out object defObj, out object _) && defObj is Array da && da.Length == documentNames.Count)
+                    defaults = da.Cast<object?>().Select(o => o?.ToString() ?? string.Empty).ToArray();
+            }
+            catch (Exception ex)
+            {
+                PdmLog.Debug($"Pack and Go varsayılan hedefleri okunamadı: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            var targets = new string[documentNames.Count];
             for (int i = 0; i < documentNames.Count; i++)
-                PdmLog.Info($"Pack and Go: {documentNames[i]} -> {targets[i]}");
+            {
+                var mapped = mapTarget(documentNames[i]);
+                if (mapped != null)
+                {
+                    targets[i] = mapped;
+                    PdmLog.Info($"Pack and Go: {documentNames[i]} -> {targets[i]}");
+                }
+                else
+                {
+                    var def = defaults?[i];
+                    targets[i] = string.IsNullOrWhiteSpace(def) ? documentNames[i] : def!;
+                    PdmLog.Info($"Pack and Go: {documentNames[i]} -> {targets[i]} (SOLIDWORKS varsayılanı; sanal bileşen, montajın içinde kalır)");
+                }
+            }
 
             if (!pg.SetDocumentSaveToNames(targets))
+            {
+                if (defaults != null)
+                {
+                    for (int i = 0; i < defaults.Length; i++)
+                        PdmLog.Info($"Pack and Go varsayılan hedef [{i}]: {defaults[i]}");
+                }
                 throw new InvalidOperationException("Pack and Go hedef yolları kabul edilmedi (SetDocumentSaveToNames).");
+            }
 
             var statuses = new List<int>();
             if (ext.SavePackAndGo(pg) is Array st)

@@ -5,7 +5,7 @@
     - AppDisplayVersion: kullanıcıya görünen hali (Kasa Gezgini sağ alt, Setup, Programlar ve Özellikler).
   -->
   <PropertyGroup>
-    <Version>2026.12.0</Version>
+    <Version>2026.12.2</Version>
     <AppDisplayVersion>v$(Version)</AppDisplayVersion>
     <InformationalVersion>$(AppDisplayVersion)</InformationalVersion>
     <!-- .NET 8 SDK sürüm metninin sonuna "+<git commit>" ekliyor; görünen sürüm sade kalsın. -->

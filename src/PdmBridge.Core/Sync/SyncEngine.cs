@@ -132,6 +132,8 @@ namespace PdmBridge.Core.Sync
             var sw = System.Diagnostics.Stopwatch.StartNew();
             await _syncMutex.WaitAsync(ct).ConfigureAwait(false);
             var waitedForMutexMs = sw.ElapsedMilliseconds;
+            // Drive ve yerel kayıt okunmadan ÖNCE: bu andan sonra check-in / check-out görmüş dosyaların planı eskidir.
+            var operationStamp = _db.Operations.Stamp;
             try
             {
                 // Bağımsız iki istek paralel: vault.json ve değişiklik token'ı.
@@ -185,7 +187,7 @@ namespace PdmBridge.Core.Sync
                     _currentUser,
                     _pathResolver);
 
-                var summary = await ApplyActionsAsync(actions, ct).ConfigureAwait(false);
+                var summary = await ApplyActionsAsync(actions, operationStamp, ct).ConfigureAwait(false);
                 _db.SetMeta("changesPageToken", startToken);
                 _db.SetMeta("lastSyncUtc", DateTime.UtcNow.ToString("O"));
                 _lastFullSyncUtc = DateTime.UtcNow;
@@ -225,6 +227,7 @@ namespace PdmBridge.Core.Sync
                 return await RunFullSyncAsync(ct).ConfigureAwait(false);
 
             await _syncMutex.WaitAsync(ct).ConfigureAwait(false);
+            var operationStamp = _db.Operations.Stamp;
             try
             {
                 // 1 API çağrısı (değişiklik yoksa): changes feed. Ağaç önbellekten gelir.
@@ -252,7 +255,7 @@ namespace PdmBridge.Core.Sync
                     _currentUser,
                     _pathResolver);
 
-                var summary = await ApplyActionsAsync(actions, ct).ConfigureAwait(false);
+                var summary = await ApplyActionsAsync(actions, operationStamp, ct).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(batch.NextPageToken))
                     _db.SetMeta("changesPageToken", batch.NextPageToken);
                 _db.SetMeta("lastSyncUtc", DateTime.UtcNow.ToString("O"));
@@ -335,6 +338,7 @@ namespace PdmBridge.Core.Sync
         public async Task GetLatestForFileAsync(string relativePath, CancellationToken ct)
         {
             var norm = VaultPathResolver.Normalize(relativePath);
+            using var operation = _db.Operations.Begin(norm);
             var item = await _remote.GetFileByRelativePathAsync(norm, ct).ConfigureAwait(false)
                        ?? throw new FileNotFoundException($"Dosya Drive'da bulunamadı: {norm}");
 
@@ -496,11 +500,23 @@ namespace PdmBridge.Core.Sync
             return VaultPathResolver.Normalize(fullOrRelativePath);
         }
 
-        private async Task<SyncSummary> ApplyActionsAsync(IReadOnlyList<SyncAction> actions, CancellationToken ct)
+        private async Task<SyncSummary> ApplyActionsAsync(IReadOnlyList<SyncAction> actions, long operationStamp, CancellationToken ct)
         {
             // Kullanıcı kararı bekleyen çakışmalara dokunulmaz (indirme dosyanın üzerine yazardı).
             if (IsConflictPending != null)
                 actions = actions.Where(a => !IsConflictPending(a.RelativePath)).ToList();
+
+            // Tur sürerken check-in / check-out / undo gören dosya: plan eski bilgiye dayanıyor. Check-in'in yüklediği sürüm
+            // "Drive'da başka değişiklik" sanılıp çakışma açılıyor, işlemden önce okunan kilit kayda geri yazılıp check-in
+            // edilen dosya tekrar check-out görünüyordu. Bu turda atlanır, sonraki tur güncel bilgiyle planlar.
+            var touched = actions.Where(a => _db.Operations.TouchedSince(a.RelativePath, operationStamp)).ToList();
+            if (touched.Count > 0)
+            {
+                PdmLog.Debug($"Senkron: işlemi süren/yeni biten {touched.Count} eylem bu turda atlandı " +
+                             $"({string.Join(", ", touched.Select(a => a.RelativePath).Distinct(StringComparer.OrdinalIgnoreCase))}).");
+                MarkLocksDirty();
+                actions = actions.Except(touched).ToList();
+            }
 
             var summary = new SyncSummary();
             var maxParallel = Math.Max(1, _config.MaxParallelDownloads);

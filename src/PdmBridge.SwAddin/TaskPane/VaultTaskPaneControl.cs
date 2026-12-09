@@ -876,13 +876,15 @@ namespace PdmBridge.SwAddin.TaskPane
         private List<ImportSourceFile> CollectReferenceTree(string topPath)
         {
             var files = new Dictionary<string, ImportSourceFile>(StringComparer.OrdinalIgnoreCase);
-            var queue = new Queue<string>();
-            queue.Enqueue(topPath);
+            // (belge, sahibi): sahibi, belgeyi içeren gerçek dosya. Sanal bileşen ayrı dosya değildir; montajının içinde
+            // taşınır. Plana girmez, ama içindeki gerçek referanslar (sanal alt montajın parçaları) onu içeren montaja bağlanır.
+            var queue = new Queue<(string Path, string Owner)>();
+            queue.Enqueue((topPath, topPath));
             var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             while (queue.Count > 0)
             {
-                var current = queue.Dequeue();
+                var (current, owner) = queue.Dequeue();
                 if (!expanded.Add(current))
                     continue;
 
@@ -890,14 +892,20 @@ namespace PdmBridge.SwAddin.TaskPane
                 {
                     if (string.Equals(dep, topPath, StringComparison.OrdinalIgnoreCase))
                         continue;
+                    if (VaultImportPlanner.IsVirtualComponentPath(dep))
+                    {
+                        PdmLog.Info($"Kasaya Al: sanal bileşen montajıyla birlikte taşınacak: {Path.GetFileName(dep)} ({Path.GetFileName(owner)})");
+                        queue.Enqueue((dep, owner));
+                        continue;
+                    }
                     if (!files.TryGetValue(dep, out var src))
                     {
                         src = new ImportSourceFile { SourcePath = dep };
                         files[dep] = src;
-                        queue.Enqueue(dep);
+                        queue.Enqueue((dep, dep));
                     }
-                    if (!src.ParentPaths.Contains(current, StringComparer.OrdinalIgnoreCase))
-                        src.ParentPaths.Add(current);
+                    if (!src.ParentPaths.Contains(owner, StringComparer.OrdinalIgnoreCase))
+                        src.ParentPaths.Add(owner);
                 }
             }
 

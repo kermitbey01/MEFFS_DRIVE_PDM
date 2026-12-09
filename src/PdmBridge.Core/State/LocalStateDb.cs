@@ -13,6 +13,12 @@ namespace PdmBridge.Core.State
         private readonly string _connectionString;
         private readonly object _syncLock = new object();
 
+        /// <summary>
+        /// Dosya üzerinde süren kullanıcı işlemleri. Bu kaydı paylaşan tüm servisler (check-in, kilit, çakışma) ve senkron
+        /// aynı izleyiciyi görür: senkron işlemdeki dosyaya dokunmaz (bkz. <see cref="LocalOperationTracker"/>).
+        /// </summary>
+        public LocalOperationTracker Operations { get; } = new LocalOperationTracker();
+
         public LocalStateDb(string dbFilePath)
         {
             var dir = Path.GetDirectoryName(dbFilePath);

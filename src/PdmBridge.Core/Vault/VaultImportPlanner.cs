@@ -234,6 +234,30 @@ namespace PdmBridge.Core.Vault
         public static bool LooksLikeToolbox(string path) =>
             ToolboxMarkers.Any(m => path.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0);
 
+        /// <summary>
+        /// SOLIDWORKS sanal bileşeni mi? Sanal bileşenler montaj dosyasının içinde saklanır; montaj açıkken SOLIDWORKS onları
+        /// geçici klasöre ("%TEMP%\swxNNNN\VC~~\Montaj\Bileşen^Montaj.SLDPRT") açar. Ayrı bir dosya değildir: kasaya
+        /// kopyalanmaz, Pack and Go'da hedef yolu verilmez (verilirse SetDocumentSaveToNames tüm listeyi reddeder).
+        /// </summary>
+        public static bool IsVirtualComponentPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return false;
+
+            var p = path!.Replace('/', '\\');
+            if (p.IndexOf(@"\VC~~\", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            // Sanal bileşen adı "Bileşen^ÜstMontaj.uzantı" biçimindedir; geçici klasör dışında '^' içeren ad gerçek bir dosya olabilir.
+            var name = p.Substring(p.LastIndexOf('\\') + 1);
+            if (name.IndexOf('^') < 0)
+                return false;
+            if (!Path.IsPathRooted(p))
+                return true;
+            var temp = Path.GetTempPath().Replace('/', '\\').TrimEnd('\\') + "\\";
+            return p.StartsWith(temp, StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>Tam yol kasanın içindeyse kasa köküne göre yolunu döner, değilse null.</summary>
         public static string? ToVaultRelative(string localVaultRoot, string fullPath)
         {
@@ -272,14 +296,21 @@ namespace PdmBridge.Core.Vault
             {
                 if (string.IsNullOrWhiteSpace(s.SourcePath))
                     continue;
+                // Sanal bileşenler montajın içinde taşınır; ayrı dosya olarak plana girmez.
+                if (IsVirtualComponentPath(s.SourcePath))
+                    continue;
                 if (seen.TryGetValue(s.SourcePath, out var prev))
                 {
                     foreach (var p in s.ParentPaths)
-                        if (!prev.ParentPaths.Contains(p, StringComparer.OrdinalIgnoreCase))
+                        if (!IsVirtualComponentPath(p) && !prev.ParentPaths.Contains(p, StringComparer.OrdinalIgnoreCase))
                             prev.ParentPaths.Add(p);
                     continue;
                 }
-                var copy = new ImportSourceFile { SourcePath = s.SourcePath, ParentPaths = s.ParentPaths.ToList() };
+                var copy = new ImportSourceFile
+                {
+                    SourcePath = s.SourcePath,
+                    ParentPaths = s.ParentPaths.Where(p => !IsVirtualComponentPath(p)).ToList()
+                };
                 seen[s.SourcePath] = copy;
                 all.Add(copy);
             }

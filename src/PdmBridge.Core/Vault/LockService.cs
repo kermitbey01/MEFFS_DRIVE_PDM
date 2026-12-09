@@ -109,6 +109,7 @@ namespace PdmBridge.Core.Vault
         {
             if (file == null || string.IsNullOrEmpty(file.FileId))
                 return LockResult.NotFound(file?.RelativePath ?? string.Empty);
+            using var operation = _db.Operations.Begin(file.RelativePath);
 
             // Layer 1: Pre-check existing locks, state, and latest revision
             // (iki bağımsız Drive sorgusu paralel gönderilir)
@@ -182,6 +183,7 @@ namespace PdmBridge.Core.Vault
             var norm = VaultPathResolver.Normalize(relativePath);
             var vf = _db.GetByRelativePath(norm)
                      ?? throw new InvalidOperationException($"Dosya kaydı bulunamadı: {norm}");
+            using var operation = _db.Operations.Begin(norm);
 
             if (string.IsNullOrEmpty(vf.FileId))
                 throw new InvalidOperationException("Henüz kasaya eklenmemiş dosyada Undo Check-out yapılamaz.");

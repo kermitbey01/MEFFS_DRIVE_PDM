@@ -36,6 +36,8 @@ namespace PdmBridge.Core.Remote
         // Bulunmazsa sorgular "drive" kapsamı olmadan tüm kullanıcı Drive'ında çalışır: hem yavaş
         // (kasayla ilgisiz dosyalar sayfalanır) hem de eksik (başkalarının yüklediği dosyalar gelmeyebilir).
         private bool _driveScopeResolved;
+        // Kasa köküne erişim yok (404/403) uyarısı her denemede yığın iziyle tekrar yazılmasın.
+        private bool _vaultRootAccessWarned;
         private sealed class VaultJsonCache
         {
             public VaultJsonCache(string md5, string json) { Md5 = md5; Json = json; }
@@ -301,9 +303,26 @@ namespace PdmBridge.Core.Remote
                 }
 
                 _driveScopeResolved = true;
+                if (_vaultRootAccessWarned)
+                {
+                    _vaultRootAccessWarned = false;
+                    PdmLog.Info("Kasa kök klasörüne erişim sağlandı.");
+                }
 
                 // İlk bağlantıda sunucu saatini de öğren (ilk geçmiş/kilit kaydı yazılmadan önce).
                 await TryRefreshServerClockAsync(ct).ConfigureAwait(false);
+            }
+            catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound ||
+                                                ex.HttpStatusCode == HttpStatusCode.Forbidden)
+            {
+                // Drive, erişim izni olmayan klasör için de 404 döner: bu hesap kasa klasörünü (ya da Shared Drive'ı) göremiyor.
+                if (!_vaultRootAccessWarned)
+                {
+                    _vaultRootAccessWarned = true;
+                    PdmLog.Warn($"Kasa kök klasörüne erişilemiyor (Drive {(int)ex.HttpStatusCode}, klasör {_vaultRootFolderId}). " +
+                                "Oturum açan Google hesabı kasanın Shared Drive'ına üye değil ya da klasör silinmiş/taşınmış. " +
+                                "Yöneticiden hesabı Shared Drive'a (en az 'İçerik yöneticisi') eklemesini isteyin; erişim verilince kendiliğinden düzelir.", ex);
+                }
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
@@ -786,9 +805,10 @@ namespace PdmBridge.Core.Remote
             return ToOrderedLockRecords(files);
         }
 
-        private static List<LockRecord> ToOrderedLockRecords(IEnumerable<DriveFile> files) =>
+        private List<LockRecord> ToOrderedLockRecords(IEnumerable<DriveFile> files) =>
             files
                 .Where(IsLockFileActive) // Sunucu filtresine ek savunma katmanı
+                .Where(f => !_releasedLockIds.ContainsKey(f.Id))
                 .Select(MapToLockRecord)
                 .OrderBy(l => l.CreatedTimeUtc)
                 .ThenBy(l => l.LockId, StringComparer.Ordinal)
@@ -852,15 +872,13 @@ namespace PdmBridge.Core.Remote
                 req.SupportsAllDrives = true;
                 await ExecuteWithRetryAsync(() => req.ExecuteAsync(ct), ct).ConfigureAwait(false);
             }
-            catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound)
+            catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.NotFound ||
+                                                ex.HttpStatusCode == HttpStatusCode.Forbidden)
             {
-                // Already deleted
-            }
-            catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.Forbidden)
-            {
-                // User has Shared Drive 'Contributor' role (cannot delete files on Drive!).
-                // Mark lock inactive via appProperties so Check-in / Undo Check-out succeeds cleanly!
-                PdmLog.Info($"Kilit silinemedi (403, muhtemelen Contributor rolü); pasif işaretleniyor: {lockId}");
+                // Shared Drive'da silme yetkisi olmayan rol (ör. "Katkıda bulunan") yalnızca 403 değil 404 "File not found"
+                // da alabiliyor. 404'ü "zaten silinmiş" sayıp yutmak kilidi Drive'da aktif bırakıyordu: check-in başarılı
+                // görünüp dosya tekrar check-out görünüyordu. Kilit appProperties ile pasif işaretlenir; güncelleme de 404
+                // verirse dosya gerçekten yok demektir.
                 var deactivateMeta = new DriveFile
                 {
                     AppProperties = new Dictionary<string, string>
@@ -870,7 +888,38 @@ namespace PdmBridge.Core.Remote
                 };
                 var updateReq = _service.Files.Update(deactivateMeta, lockId);
                 updateReq.SupportsAllDrives = true;
-                await ExecuteWithRetryAsync(() => updateReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
+                updateReq.Fields = "id";
+                try
+                {
+                    await ExecuteWithRetryAsync(() => updateReq.ExecuteAsync(ct), ct).ConfigureAwait(false);
+                    PdmLog.Info($"Kilit silinemedi ({(int)ex.HttpStatusCode} {FirstReason(ex)}, Shared Drive rolü silmeye izin vermiyor olabilir); " +
+                                $"pasif işaretlendi: {lockId}");
+                }
+                catch (GoogleApiException updateEx) when (updateEx.HttpStatusCode == HttpStatusCode.NotFound &&
+                                                          ex.HttpStatusCode == HttpStatusCode.NotFound)
+                {
+                    // Kilit zaten silinmiş.
+                }
+            }
+            _releasedLockIds[lockId] = DateTime.UtcNow;
+            PruneReleasedLockIds();
+        }
+
+        // Bu istemcinin bıraktığı kilitler. Drive'ın arama dizini (files.list q=...) silinen / pasifleşen dosyayı bir süre
+        // daha döndürebiliyor; bırakılan kilit hemen ardından gelen listede "hâlâ sende" görünüp kaydı ve dosyanın
+        // salt-okunurluğunu geri çeviriyordu. Kilit kimlikleri tekrar kullanılmaz: listeden düşmek güvenli.
+        private readonly ConcurrentDictionary<string, DateTime> _releasedLockIds =
+            new ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal);
+
+        private static readonly TimeSpan ReleasedLockMemory = TimeSpan.FromMinutes(15);
+
+        private void PruneReleasedLockIds()
+        {
+            var cutoff = DateTime.UtcNow - ReleasedLockMemory;
+            foreach (var kv in _releasedLockIds)
+            {
+                if (kv.Value < cutoff)
+                    _releasedLockIds.TryRemove(kv.Key, out _);
             }
         }
 
